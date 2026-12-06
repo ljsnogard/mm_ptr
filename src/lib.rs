@@ -21,6 +21,9 @@
 #[cfg(test)]
 extern crate std;
 
+// We only use this for alloc::alloc::Global
+extern crate alloc;
+
 mod alloc_utils_;
 mod owned_;
 mod shared_;

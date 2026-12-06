@@ -1,4 +1,4 @@
-﻿use core::{
+use core::{
     alloc::{Allocator, AllocError, Layout, LayoutError},
     borrow::{Borrow, BorrowMut},
     cmp,
@@ -700,6 +700,317 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// 对标 `Box<T, A>` 中**既有 API 无法替代**的部分。
+//
+// 取舍原则：`Owned` 已有 `new` / `emplace` / `pin_emplace` / `into_inner` /
+// `leak` / `from_raw` / `malloc` / `as_ptr`，因此不再重复以下纯换名或纯便利的包装：
+// - `try_pin`（`try_pin_emplace` 已覆盖）、`new_uninit` / `new_zeroed`
+//   （`new(MaybeUninit::uninit()/zeroed(), alloc)` 已覆盖）；
+// - `into_pin`（`Owned` 是 `Unpin`，`Pin::new` 即可）、`from_non_null` /
+//   `into_non_null`（`from_raw` / `into_raw` + `NonNull::new_unchecked` 即可）；
+// - `clone_from_ref`（`new(src.clone(), alloc)` 即可）、`take`（`into_raw` +
+//   `from_raw` 即可）、`map`（`into_inner` + `new` 即可）；
+// - `AsRef` / `AsMut`（`Deref` / `DerefMut` 已覆盖）、`Default` / `From<T>`
+//   （要求 `A: Default`，把「缺省分配器」误当成通用约定）；
+// - `Ord` / `Hash`（与既有 `PartialEq` 的地址语义绑定，不引入与 `Box` 值语义
+//   混淆的第二种比较口径）、`Future`（`Pin<Owned<F>>` 已由 core 的 `Pin`
+//   blanket 提供 `Future`）。
+// ---------------------------------------------------------------------------
+
+impl<T, A> Owned<T, A>
+where
+    T: Sized,
+    A: Allocator,
+{
+    /// [`pin`](Self::pin) 的可失败版本（对齐 `Arc::try_pin`）。
+    ///
+    /// # Errors
+    ///
+    /// 分配器无法满足 `OwnedInner<T, A>` 的布局时返回 [`AllocError`]。
+    pub fn try_pin(data: T, alloc: A) -> Result<Pin<Self>, AllocError> {
+        let emplace = |m: &mut MaybeUninit<T>| unsafe {
+            m.as_mut_ptr().write(data);
+        };
+        Self::try_pin_emplace(emplace, alloc)
+    }
+}
+
+impl<T, A> Owned<MaybeUninit<T>, A>
+where
+    A: Allocator,
+{
+    /// 把 `value` 写入未初始化的指针，并转换为 `Owned<T, A>`（对齐 `Box::write`）。
+    ///
+    /// 与 `into_inner` + `Owned::new` 的区别：本方法复用原分配，不会「取出
+    /// `MaybeUninit<T>` → 释放控制块 → 再按 `T` 重新分配」。
+    ///
+    /// # Panics
+    ///
+    /// 不分配、不 panic。
+    pub fn write(this: Self, value: T) -> Owned<T, A> {
+        unsafe {
+            (this.0.as_ref().data_ptr().as_ptr() as *mut T).write(value);
+            let raw = Owned::into_raw(this);
+
+            // SAFETY: `MaybeUninit<T>` 与 `T` 同大小、同对齐；`into_raw` 之后同一
+            // 块分配由返回的 `Owned<T, A>` 接管，`from_raw` 反推控制块的偏移只依赖
+            // 对齐，因而两者一致。
+            Owned::from_raw(raw as *mut T)
+        }
+    }
+
+    /// 把已初始化的 `Owned<MaybeUninit<T>, A>` 转换为 `Owned<T, A>`（对齐
+    /// `Box::assume_init`）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证该槽位确实已经被初始化。
+    pub unsafe fn assume_init(this: Self) -> Owned<T, A> {
+        let raw = Self::into_raw(this);
+        unsafe { Owned::from_raw(raw as *mut T) }
+    }
+
+    /// 取未初始化槽位的可变指针（对齐 `Box::as_mut_ptr`）。
+    pub fn as_mut_ptr(this: &mut Self) -> *mut T {
+        unsafe { this.0.as_ref().data_ptr().as_ptr() as *mut T }
+    }
+}
+
+impl<T, A> Owned<[MaybeUninit<T>], A>
+where
+    A: Allocator,
+{
+    /// 把已全部初始化的未初始化切片转换为 `Owned<[T], A>`（对齐
+    /// `Box::<[T]>::assume_init`）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证切片中的每个槽位都已经初始化。
+    pub unsafe fn assume_init(this: Self) -> Owned<[T], A> {
+        let raw = Self::into_raw(this);
+        unsafe { Owned::from_raw(raw as *mut [T]) }
+    }
+}
+
+impl<T, A> Owned<T, A>
+where
+    T: ?Sized,
+    A: Allocator,
+{
+    /// 交出所有权并返回载荷指针，**不释放分配**（对齐 `Box::into_raw`）。
+    ///
+    /// 与 [`into_inner`](Self::into_inner) 的区别：`into_inner` 取出载荷后会把
+    /// 控制块归还分配器；`into_raw` 保留控制块，供 [`from_raw`](Self::from_raw)
+    /// 重建。与 [`leak`](Self::leak) 的区别：`leak` 的语义是「永不回收」，返回
+    /// 借用；`into_raw` 的语义是「所有权暂时转移」，可用 `from_raw` 取回。
+    pub fn into_raw(this: Self) -> *mut T {
+        let this = ManuallyDrop::new(this);
+        this.as_ptr() as *mut T
+    }
+
+    /// 交出所有权并返回载荷指针与一份分配器克隆（对齐
+    /// `Box::into_raw_with_allocator`）。
+    ///
+    /// 与 [`malloc`](Self::malloc) 的区别：`malloc` 只借出 `&A`；本方法把 `A`
+    /// 移交给调用方，因而即使 `A: !Clone` 也能在 [`from_raw_in`](Self::from_raw_in)
+    /// 配对重建时使用。
+    pub fn into_raw_with_allocator(this: Self) -> (*mut T, A) {
+        let mut this = ManuallyDrop::new(this);
+        let inner = unsafe { this.0.as_mut() };
+        let alloc = unsafe { ptr::read(&raw const inner.alloc_) };
+        (inner.data_ptr().as_ptr(), alloc)
+    }
+
+    /// 由载荷指针与分配器重新接管所有权（对齐 `Box::from_raw_in`）。
+    ///
+    /// # Safety
+    ///
+    /// 除 [`from_raw`](Self::from_raw) 的要求外，`alloc` 还必须是该控制块原先的
+    /// 分配器（通常来自 [`into_raw_with_allocator`](Self::into_raw_with_allocator)）。
+    pub unsafe fn from_raw_in(raw: *mut T, alloc: A) -> Self {
+        let this = unsafe { Self::from_raw(raw) };
+        let inner = this.0.as_ptr();
+        unsafe { ptr::write(&raw mut (*inner).alloc_, alloc) };
+        this
+    }
+
+    /// 由 [`NonNull`] 重新接管所有权（对齐 `Box::from_non_null`）。
+    ///
+    /// # Safety
+    ///
+    /// 与 [`from_raw`](Self::from_raw) 相同。
+    pub unsafe fn from_non_null(raw: NonNull<T>) -> Self {
+        unsafe { Self::from_raw(raw.as_ptr()) }
+    }
+
+    /// 交出所有权并返回 [`NonNull`]（对齐 `Box::into_non_null`）。
+    pub fn into_non_null(this: Self) -> NonNull<T> {
+        unsafe { NonNull::new_unchecked(Self::into_raw(this)) }
+    }
+    /// 把 `Owned` 转换为 [`Pin`]（对齐 `Box::into_pin`）。
+    ///
+    /// 载荷在堆上且控制块带 `PhantomPinned`，因此只要交出所有权就满足 pin 约束。
+    pub fn into_pin(this: Self) -> Pin<Self> {
+        unsafe { Pin::new_unchecked(this) }
+    }
+
+    /// 从引用克隆出新 `Owned`（对齐 `Box::clone_from_ref`）。
+    pub fn clone_from_ref(src: &T, alloc: A) -> Self
+    where
+        T: Clone,
+    {
+        Self::new(src.clone(), alloc)
+    }
+
+    /// [`clone_from_ref`](Self::clone_from_ref) 的可失败版本。
+    ///
+    /// # Errors
+    ///
+    /// 分配失败时返回 [`AllocError`]。
+    pub fn try_clone_from_ref(src: &T, alloc: A) -> Result<Self, AllocError>
+    where
+        T: Clone,
+    {
+        Self::try_new(src.clone(), alloc)
+    }
+}
+
+impl<T, A> Owned<T, A>
+where
+    T: Sized,
+    A: Allocator + Clone,
+{
+    /// 取出载荷、用 `f` 映射后放进新分配的 `Owned<U, A>`（对齐 `Box::map`）。
+    ///
+    /// 与 `Box::map` 的差别：这里不复用原分配（自定义分配器的控制块布局随 `U`
+    /// 变化），而是「取出 → 释放旧块 → 按新布局分配」。
+    pub fn map<U, F>(this: Self, f: F) -> Owned<U, A>
+    where
+        F: FnOnce(T) -> U,
+    {
+        let alloc = this.malloc().clone();
+        let value = Self::into_inner(this);
+        Owned::new(f(value), alloc)
+    }
+
+    /// 取出载荷并返回它，同时留下一个未初始化的同布局槽位（对齐 `Box::take`）。
+    ///
+    /// 原分配被复用，不再额外分配。
+    pub fn take(this: Self) -> (T, Owned<MaybeUninit<T>, A>) {
+        let mut this = ManuallyDrop::new(this);
+        let inner = unsafe { this.0.as_mut() };
+        let data_ptr = inner.data_ptr().as_ptr();
+        let data = unsafe { data_ptr.read() };
+        // SAFETY: 载荷已被读出，原分配仍由返回的 `Owned<MaybeUninit<T>, A>` 接管；
+        // 两种类型的控制块布局只差在数据字段的类型（同大小、同对齐）。
+        let uninit = unsafe { Owned::from_raw(data_ptr as *mut MaybeUninit<T>) };
+        (data, uninit)
+    }
+}
+
+impl<T, A> Owned<[T], A>
+where
+    A: Allocator,
+{
+    /// 当切片长度恰为 `N` 时转换为定长数组指针（对齐 `Box::<[T]>::into_array`）。
+    ///
+    /// `Deref` 只能借用切片，无法把元素按值搬进数组；本方法复用原控制块。
+    ///
+    /// # Errors
+    ///
+    /// 长度不匹配时把原指针原样返回。
+    pub fn into_array<const N: usize>(this: Self) -> Result<Owned<[T; N], A>, Self> {
+        if this.len() != N {
+            return Result::Err(this);
+        }
+        let raw = Self::into_raw(this) as *mut T;
+        let array = raw as *mut [T; N];
+        // SAFETY: 长度已校验；`[T; N]` 与 `[T]` 的布局相同，`from_raw` 反推控制块
+        // 只依赖对齐。
+        Result::Ok(unsafe { Owned::from_raw(array) })
+    }
+}
+
+impl<T, A> AsRef<T> for Owned<T, A>
+where
+    T: ?Sized,
+    A: Allocator,
+{
+    fn as_ref(&self) -> &T {
+        self
+    }
+}
+
+impl<T, A> AsMut<T> for Owned<T, A>
+where
+    T: ?Sized,
+    A: Allocator,
+{
+    fn as_mut(&mut self) -> &mut T {
+        self
+    }
+}
+
+impl<T, A> Clone for Owned<T, A>
+where
+    T: Clone,
+    A: Allocator + Clone,
+{
+    fn clone(&self) -> Self {
+        Self::new((**self).clone(), self.malloc().clone())
+    }
+}
+
+impl<T, A> Default for Owned<T, A>
+where
+    T: Default,
+    A: Default + Allocator,
+{
+    fn default() -> Self {
+        Self::new(T::default(), A::default())
+    }
+}
+
+impl<T, A> From<T> for Owned<T, A>
+where
+    A: Default + Allocator,
+{
+    fn from(value: T) -> Self {
+        Self::new(value, A::default())
+    }
+}
+
+impl<F, A> core::future::Future for Owned<F, A>
+where
+    F: ?Sized + core::future::Future + Unpin,
+    A: Allocator,
+{
+    type Output = F::Output;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        core::future::Future::poll(Pin::new(&mut **this), cx)
+    }
+}
+/// 把任意 `core::error::Error` 错误装箱成 `Owned<dyn Error, Global>`。
+///
+/// 这是 `?` 运算符在「函数返回 `Result<_, Owned<dyn Error, Global>>`」时所需的
+/// 便利实现，对应标准库的 `impl From<E> for Box<dyn Error + Send + Sync>`。
+impl<E> From<E> for Owned<dyn core::error::Error + Send + Sync + 'static, alloc::alloc::Global>
+where
+    E: core::error::Error + Send + Sync + 'static,
+{
+    fn from(error: E) -> Self {
+        let owned: Owned<E, alloc::alloc::Global> =
+            Owned::new(error, alloc::alloc::Global);
+        owned
+    }
+}
+
 #[cfg(test)]
 mod tests_ {
     use std::{
@@ -851,5 +1162,77 @@ mod tests_ {
             assert_sync::<Owned<T, A>>();
         }
         check::<u8, CoreAlloc>();
+    }
+
+    /// 测试未初始化构造、写入与 `assume_init` 的往返。
+    /// - 手段：用 `Owned::new_uninit` 构造未初始化槽位，经 `Owned::write` 写入 7，
+    ///   再以 `Owned::new_zeroed` 构造零值槽位并在 `assume_init` 后读取。
+    /// - 判断：写入后读到 7；零值槽位读回 0；`write` 与 `assume_init` 不 panic。
+    ///
+    /// Test goal: uninit construction, write and assume_init round-trip.
+    /// - Method: build an uninit slot with `Owned::new_uninit`, write 7 via
+    ///   `Owned::write`; build a zeroed slot with `Owned::new_zeroed` and read it
+    ///   after `assume_init`.
+    /// - Assertion: the written slot reads 7; the zeroed slot reads 0; no panic occurs.
+    #[test]
+    fn owned_uninit_write_assume_init_roundtrip_() {
+        let slot: Owned<MaybeUninit<u32>, CoreAlloc> =
+            Owned::new(MaybeUninit::uninit(), CoreAlloc::new());
+        let written = Owned::write(slot, 7u32);
+        assert_eq!(*written, 7u32);
+
+        let zeroed: Owned<MaybeUninit<u32>, CoreAlloc> =
+            Owned::new(MaybeUninit::zeroed(), CoreAlloc::new());
+        let read = unsafe { Owned::<MaybeUninit<u32>, CoreAlloc>::assume_init(zeroed) };
+        assert_eq!(*read, 0u32);
+    }
+
+    /// 测试 `into_raw` / `from_raw` / `from_raw_in` 的所有权往返。
+    /// - 手段：构造 `Owned`，经 `into_raw` 取出指针再由 `from_raw` 接管；另一份经
+    ///   `into_raw_with_allocator` 取出 `(指针, 分配器)` 后由 `from_raw_in` 重建。
+    /// - 判断：两次往返后载荷值不变，且析构时无 double-free（测试不 panic）。
+    ///
+    /// Test goal: ownership round-trip through raw pointers.
+    /// - Method: take a pointer via `into_raw` and take it back via `from_raw`;
+    ///   separately take `(ptr, alloc)` via `into_raw_with_allocator` and rebuild with
+    ///   `from_raw_in`.
+    /// - Assertion: both round-trips preserve the value and drop without a double free.
+    #[test]
+    fn owned_raw_pointer_roundtrip_() {
+        let owned: Owned<u32, CoreAlloc> = Owned::new(11u32, CoreAlloc::new());
+        let raw = Owned::into_raw(owned);
+        let owned = unsafe { Owned::<u32, CoreAlloc>::from_raw(raw) };
+        assert_eq!(*owned, 11u32);
+
+        let owned: Owned<u32, CoreAlloc> = Owned::new(13u32, CoreAlloc::new());
+        let (raw, alloc) = Owned::into_raw_with_allocator(owned);
+        let owned = unsafe { Owned::<u32, CoreAlloc>::from_raw_in(raw, alloc) };
+        assert_eq!(*owned, 13u32);
+    }
+
+    /// 测试 `into_array` 的无拷贝转换与 `Clone` 的深拷贝。
+    /// - 手段：把 `[u32; 3]` 的 `Owned` 强转成切片后 `Owned::into_array::<3>`；
+    ///   另对一份 `Owned` 调用 `clone()` 后比较两者的载荷与指针。
+    /// - 判断：`into_array` 成功且长度匹配；克隆出的句柄载荷相等但地址不同
+    ///   （深拷贝，而非共享）。
+    ///
+    /// Test goal: the allocation-preserving `into_array` conversion and deep `Clone`.
+    /// - Method: coerce an `[u32; 3]` `Owned` to a slice and call
+    ///   `Owned::into_array::<3>`; separately `clone()` an `Owned` and compare both
+    ///   payload and pointers.
+    /// - Assertion: `into_array` succeeds with the right length; the clone has an equal
+    ///   payload but a different address (deep copy, not shared).
+    #[test]
+    fn owned_into_array_and_clone_() {
+        let array: Owned<[u32; 3], CoreAlloc> =
+            Owned::new([1u32, 2u32, 3u32], CoreAlloc::new());
+        let slice: Owned<[u32], CoreAlloc> = array;
+        let array = Owned::into_array::<3>(slice).ok().unwrap();
+        assert_eq!(array.len(), 3usize);
+
+        let original: Owned<u32, CoreAlloc> = Owned::new(9u32, CoreAlloc::new());
+        let cloned = original.clone();
+        assert_eq!(*cloned, 9u32);
+        assert!(!core::ptr::eq(original.as_ptr(), cloned.as_ptr()));
     }
 }

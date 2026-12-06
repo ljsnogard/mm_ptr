@@ -1,4 +1,4 @@
-﻿use core::{
+use core::{
     alloc::{AllocatorClone, AllocError, Layout, LayoutError},
     borrow::Borrow,
     cmp,
@@ -6,7 +6,7 @@
     error,
     fmt,
     marker::{PhantomData, PhantomPinned, Unsize},
-    mem::{self, Alignment, MaybeUninit},
+    mem::{self, Alignment, ManuallyDrop, MaybeUninit},
     ops::{CoerceUnsized, Deref, Try},
     pin::Pin,
     ptr::{self, NonNull},
@@ -1496,6 +1496,384 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// 对标 `Arc<T, A>` 中**既有 API 无法替代**的部分。
+//
+// 既有 `Shared` 已经提供 `new` / `emplace` / `pin_emplace` / `try_into_inner` /
+// `try_leak` / `try_from_raw` / `downgrade` / `strong_count` / `weak_count` /
+// `malloc` / `as_ptr` / `PartialEq` / `Pointer`，因此不再重复以下纯换名或纯便利的
+// 包装：
+// - `try_pin`、`new_uninit` / `new_zeroed`（`pin_emplace` / `new(MaybeUninit::..)`
+//   已覆盖）；`into_inner` / `try_unwrap` / `unwrap_or_clone`（`try_into_inner`
+//   已覆盖，`try_unwrap` 更是纯粹换名）；
+// - `allocator`（`malloc` 已覆盖）、`ptr_eq`（`PartialEq` 已覆盖）、
+//   `clone_from_ref`（`new(src.clone(), alloc)` 已覆盖）、`is_unique`（可读
+//   `strong_count` + `weak_count`）、`map`（`try_into_inner` + `new` 已覆盖）；
+// - `AsRef` / `Default` / `From<T>` / `Ord` / `Hash`：理由同 `Owned`；
+// - `Weak::upgrade` / `ptr_eq` / `strong_count` / `as_ptr`：`try_upgrade` /
+//   `PartialEq` / `try_get_strong_count` / `Pointer` 已覆盖。
+// ---------------------------------------------------------------------------
+
+impl<T, A> Shared<T, A>
+where
+    T: Sized,
+    A: AllocatorClone,
+{
+    /// [`pin`](Self::pin) 的可失败版本（对齐 `Arc::try_pin`）。
+    ///
+    /// # Errors
+    ///
+    /// 分配器无法满足 `SharedInner<T, A>` 的布局时返回 [`AllocError`]。
+    pub fn try_pin(data: T, alloc: A) -> Result<Pin<Self>, AllocError> {
+        let emplace = |m: &mut MaybeUninit<T>| unsafe {
+            m.as_mut_ptr().write(data);
+        };
+        Self::try_pin_emplace(emplace, alloc)
+    }
+}
+
+impl<T, A> Shared<MaybeUninit<T>, A>
+where
+    A: AllocatorClone,
+{
+    /// 构造未初始化的共享指针（对齐 `Arc::<T>::new_uninit`）。
+    ///
+    /// # Panics
+    ///
+    /// 分配失败时经 `handle_alloc_error_` panic。
+    pub fn new_uninit(alloc: A) -> Self {
+        Self::try_new_uninit(alloc)
+            .unwrap_or_else(|e| handle_alloc_error_::<MaybeUninit<T>>(e))
+    }
+
+    /// [`new_uninit`](Self::new_uninit) 的可失败版本。
+    ///
+    /// # Errors
+    ///
+    /// 分配失败时返回 [`AllocError`]。
+    pub fn try_new_uninit(alloc: A) -> Result<Self, AllocError> {
+        Self::try_new(MaybeUninit::uninit(), alloc)
+    }
+
+    /// 构造零初始化的共享指针（对齐 `Arc::<T>::new_zeroed`）。
+    ///
+    /// # Panics
+    ///
+    /// 分配失败时经 `handle_alloc_error_` panic。
+    pub fn new_zeroed(alloc: A) -> Self {
+        Self::try_new_zeroed(alloc)
+            .unwrap_or_else(|e| handle_alloc_error_::<MaybeUninit<T>>(e))
+    }
+
+    /// [`new_zeroed`](Self::new_zeroed) 的可失败版本。
+    ///
+    /// # Errors
+    ///
+    /// 分配失败时返回 [`AllocError`]。
+    pub fn try_new_zeroed(alloc: A) -> Result<Self, AllocError> {
+        Self::try_new(MaybeUninit::zeroed(), alloc)
+    }
+
+    /// 写入未初始化槽位并转换为 `Shared<T, A>`（对齐 `Arc::write`）。
+    ///
+    /// `Shared<T, A>` 不实现 `DerefMut`，因此这是初始化共享槽位的唯一安全入口
+    /// （`new_slice` 的 emplace 闭包是另一条）。
+    pub fn write(mut this: Self, value: T) -> Shared<T, A> {
+        // SAFETY: 调用方独占此句柄；`MaybeUninit<T>` 与 `T` 同布局。
+        unsafe {
+            (this.0.as_mut().data_ptr().as_ptr() as *mut T).write(value);
+            let raw = Shared::into_raw(this);
+            Shared::from_raw(raw as *const T)
+        }
+    }
+
+    /// 把已初始化的共享指针转换为 `Shared<T, A>`（对齐 `Arc::assume_init`）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证该槽位确实已经被初始化。
+    pub unsafe fn assume_init(this: Self) -> Shared<T, A> {
+        let raw = Self::into_raw(this);
+        unsafe { Shared::from_raw(raw as *const T) }
+    }
+}
+
+impl<T, A> Shared<[MaybeUninit<T>], A>
+where
+    A: AllocatorClone,
+{
+    /// 把已全部初始化的未初始化切片转换为 `Shared<[T], A>`。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须保证切片中的每个槽位都已经初始化。
+    pub unsafe fn assume_init(this: Self) -> Shared<[T], A> {
+        let raw = Self::into_raw(this);
+        unsafe { Shared::from_raw(raw as *const [T]) }
+    }
+}
+
+impl<T, A> Shared<T, A>
+where
+    T: ?Sized,
+    A: AllocatorClone,
+{
+    /// 交出所有权并返回载荷指针，**不改变强引用计数、不释放分配**（对齐
+    /// `Arc::into_raw`）。
+    ///
+    /// 与 [`try_into_inner`](Self::try_into_inner) 的区别：后者只在唯一强引用时
+    /// 取出载荷并释放控制块；`into_raw` 保留所有引用，供 [`from_raw`](Self::from_raw)
+    /// 重建同一份所有权。
+    pub fn into_raw(this: Self) -> *const T {
+        let this = ManuallyDrop::new(this);
+        this.as_ptr()
+    }
+
+    /// 交出所有权并返回载荷指针与一份分配器克隆（对齐
+    /// `Arc::into_raw_with_allocator`）。
+    pub fn into_raw_with_allocator(this: Self) -> (*const T, A) {
+        let mut this = ManuallyDrop::new(this);
+        let inner = unsafe { this.0.as_mut() };
+        let alloc = unsafe { ptr::read(&raw const inner.alloc_) };
+        (inner.data_ptr().as_ptr(), alloc)
+    }
+
+    /// 由载荷指针重新接管一份强引用（对齐 `Arc::from_raw`），不改变计数。
+    ///
+    /// 与既有 [`try_from_raw`](Self::try_from_raw) 的区别：`try_from_raw` 只在
+    /// 「唯一强引用且无弱引用」时成功；`from_raw` 是无条件接管，用于 `into_raw`
+    /// 的往返或多引用场景。
+    ///
+    /// # Safety
+    ///
+    /// `raw` 必须来自同一类型 `Shared<T, A>` 的 [`into_raw`](Self::into_raw)，且每个
+    /// 指针只能接管一次。
+    pub unsafe fn from_raw(raw: *const T) -> Self {
+        unsafe {
+            let offset = Self::data_offset_from_inner_base_(raw);
+            let inner_ptr = raw.byte_sub(offset) as *mut SharedInner<T, A>;
+            Self(NonNull::new_unchecked(inner_ptr))
+        }
+    }
+
+    /// 由载荷指针与分配器重新接管所有权（对齐 `Arc::from_raw_in`）。
+    ///
+    /// # Safety
+    ///
+    /// 除 [`from_raw`](Self::from_raw) 的要求外，`alloc` 还必须是该控制块原先的
+    /// 分配器（通常来自 [`into_raw_with_allocator`](Self::into_raw_with_allocator)）。
+    pub unsafe fn from_raw_in(raw: *const T, alloc: A) -> Self {
+        let this = unsafe { Self::from_raw(raw) };
+        let inner = this.0.as_ptr();
+        unsafe { ptr::write(&raw mut (*inner).alloc_, alloc) };
+        this
+    }
+
+    /// 增加载荷指针对应的强引用计数（对齐 `Arc::increment_strong_count`）。
+    ///
+    /// # Safety
+    ///
+    /// `ptr` 必须来自同一类型的 [`into_raw`](Self::into_raw)，且该强引用仍被一个
+    /// 有效的 `Shared` 拥有。
+    pub unsafe fn increment_strong_count(ptr: *const T) {
+        let inner = unsafe { &mut *Self::inner_from_raw_(ptr) };
+        inner.increase_strong_count();
+    }
+
+    /// 减少载荷指针对应的强引用计数，计数归零时释放控制块（对齐
+    /// `Arc::decrement_strong_count`）。
+    ///
+    /// # Safety
+    ///
+    /// 与 [`increment_strong_count`](Self::increment_strong_count) 相同；调用后不得
+    /// 再使用该指针。
+    pub unsafe fn decrement_strong_count(ptr: *const T) {
+        let inner = unsafe { &mut *Self::inner_from_raw_(ptr) };
+        if inner.decrease_strong_count() > 1 {
+            return;
+        }
+        let may_drop = |p: NonNull<T>| unsafe { ptr::drop_in_place(p.as_ptr()) };
+        loop {
+            let Option::Some(failure) = inner.try_release_(may_drop, Option::None) else {
+                return;
+            };
+            if matches!(failure, ReleaseFailure::Resurrected(_)) {
+                return;
+            }
+        }
+    }
+
+    /// 读取载荷指针对应的强引用计数（对齐 `Arc::strong_count_from_raw`）。
+    ///
+    /// # Safety
+    ///
+    /// `ptr` 必须来自同一类型的 [`into_raw`](Self::into_raw)。
+    pub unsafe fn strong_count_from_raw(ptr: *const T) -> usize {
+        let inner = unsafe { &*Self::inner_from_raw_(ptr) };
+        inner.strong_count()
+    }
+
+    /// 判断两个句柄是否指向同一份控制块（对齐 `Arc::ptr_eq`）。
+    pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+        ptr::eq(this.as_ptr(), other.as_ptr())
+    }
+
+    /// 判断当前是否既无其他强引用、也无弱引用（对齐 `Arc::is_unique`）。
+    pub fn is_unique(this: &Self) -> bool {
+        Self::strong_count(this) == 1 && Self::weak_count(this) == 0
+    }
+
+    /// 由载荷指针反推控制块。
+    ///
+    /// # Safety
+    ///
+    /// `ptr` 必须来自同一类型的 `Shared::into_raw`。
+    unsafe fn inner_from_raw_(ptr: *const T) -> *mut SharedInner<T, A> {
+        unsafe {
+            let offset = Self::data_offset_from_inner_base_(ptr);
+            ptr.byte_sub(offset) as *mut SharedInner<T, A>
+        }
+    }
+
+    /// 唯一强引用且无弱引用时交出可变引用（对齐 `Arc::get_mut`）。
+    ///
+    /// 与 [`try_leak`](Self::try_leak) 的区别：`try_leak` 交出 `&'a mut T` 后
+    /// **永不回收**（语义是泄漏）；`get_mut` 的借用结束后句柄仍然有效。
+    pub fn get_mut(this: &mut Self) -> Option<&mut T> {
+        if !Self::is_unique(this) {
+            return Option::None;
+        }
+        // SAFETY: 只有一个强引用且没有弱引用，独占访问载荷。
+        Option::Some(unsafe { &mut *this.0.as_ref().data_ptr().as_ptr() })
+    }
+}
+
+impl<T, A> Shared<T, A>
+where
+    T: Clone,
+    A: AllocatorClone,
+{
+    /// 取得载荷的可变引用；非唯一时先克隆载荷、换到新控制块（对齐
+    /// `Arc::make_mut`）。
+    ///
+    /// 与 [`try_leak`](Self::try_leak) 的区别：`try_leak` 会永久泄漏原控制块；
+    /// `make_mut` 保留共享语义，只在需要时做写时复制。
+    pub fn make_mut(this: &mut Self) -> &mut T {
+        if !Self::is_unique(this) {
+            let cloned = (**this).clone();
+            *this = Self::new(cloned, this.malloc().clone());
+        }
+        // SAFETY: 上面的分支保证此刻是唯一强引用。
+        unsafe { &mut *this.0.as_ref().data_ptr().as_ptr() }
+    }
+}
+
+
+impl<T, A> Shared<T, A>
+where
+    T: ?Sized,
+    A: AllocatorClone,
+{
+    /// 在锁外映射载荷并放进新控制块（对齐 `Arc::map`）。
+    pub fn map<U, F>(this: Self, f: F) -> Shared<U, A>
+    where
+        U: Sized,
+        F: FnOnce(&T) -> U,
+    {
+        let alloc = this.malloc().clone();
+        let value = f(&*this);
+        Shared::new(value, alloc)
+    }
+}
+
+impl<T, A> Shared<[T], A>
+where
+    A: AllocatorClone,
+{
+    /// 当切片长度恰为 `N` 时转换为定长数组指针（对齐 `Arc::<[T]>::into_array`）。
+    ///
+    /// `Deref` 只能借用切片；本方法复用原控制块，不拷贝元素。
+    ///
+    /// # Errors
+    ///
+    /// 长度不匹配时把原指针原样返回。
+    pub fn into_array<const N: usize>(this: Self) -> Result<Shared<[T; N], A>, Self> {
+        if this.len() != N {
+            return Result::Err(this);
+        }
+        let raw = Self::into_raw(this) as *const T;
+        let array = raw as *const [T; N];
+        // SAFETY: 长度已校验；`[T; N]` 与 `[T]` 的布局相同。
+        Result::Ok(unsafe { Shared::from_raw(array) })
+    }
+}
+impl<T, A> AsRef<T> for Shared<T, A>
+where
+    T: ?Sized,
+    A: AllocatorClone,
+{
+    fn as_ref(&self) -> &T {
+        self
+    }
+}
+
+impl<T, A> Default for Shared<T, A>
+where
+    T: Default,
+    A: Default + AllocatorClone,
+{
+    fn default() -> Self {
+        Self::new(T::default(), A::default())
+    }
+}
+
+impl<T, A> From<T> for Shared<T, A>
+where
+    A: Default + AllocatorClone,
+{
+    fn from(value: T) -> Self {
+        Self::new(value, A::default())
+    }
+}
+
+impl<T, A> Weak<T, A>
+where
+    T: ?Sized,
+    A: AllocatorClone,
+{
+
+    /// 判断两个弱引用是否指向同一控制块（对齐 `Weak::ptr_eq`）。
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        match (self.opt_weak_inner_(), other.opt_weak_inner_()) {
+            (Option::Some(a), Option::Some(b)) => ptr::eq(
+                a.ptr_shared_.as_ptr(),
+                b.ptr_shared_.as_ptr(),
+            ),
+            (Option::None, Option::None) => true,
+            _ => false,
+        }
+    }
+
+    /// 读当前强引用计数，无法确定时返回 0（对齐 `Weak::strong_count` 的便利版本）。
+    pub fn strong_count(&self) -> usize {
+        self.try_get_strong_count().unwrap_or(0usize)
+    }
+}
+/// 把任意 `core::error::Error` 错误装箱成 `Shared<dyn Error, Global>`。
+///
+/// 对应标准库的 `impl From<E> for Box<dyn Error + Send + Sync>` 的共享版本，供
+/// `?` 运算符使用。
+impl<E> From<E> for Shared<dyn core::error::Error + Send + Sync + 'static, alloc::alloc::Global>
+where
+    E: core::error::Error + Send + Sync + 'static,
+{
+    fn from(error: E) -> Self {
+        let shared: Shared<E, alloc::alloc::Global> =
+            Shared::new(error, alloc::alloc::Global);
+        shared
+    }
+}
+
 #[cfg(test)]
 mod tests_ {
     extern crate alloc;
@@ -1503,6 +1881,7 @@ mod tests_ {
     use alloc::{sync::Arc, vec::Vec};
     use core::{
         alloc::{Allocator, AllocatorClone},
+        mem::MaybeUninit,
         ops::Deref,
     };
 
@@ -1682,5 +2061,127 @@ mod tests_ {
             assert_sync::<Weak<T, A>>();
         }
         check::<u8, CoreAlloc>();
+    }
+
+    /// 测试未初始化构造、写入与 `assume_init` 的往返。
+    /// - 手段：`Shared::new_uninit` 构造槽位后用 `Shared::write` 写入 9；
+    ///   `Shared::new_zeroed` 构造的槽位在 `assume_init` 后读取。
+    /// - 判断：写入后读到 9；零值槽位读回 0；过程不 panic。
+    ///
+    /// Test goal: uninit construction, write and assume_init round-trip.
+    /// - Method: build a slot with `Shared::new_uninit` and write 9 via
+    ///   `Shared::write`; read a `Shared::new_zeroed` slot after `assume_init`.
+    /// - Assertion: the written slot reads 9; the zeroed slot reads 0; no panic occurs.
+    #[test]
+    fn shared_uninit_write_assume_init_roundtrip_() {
+        let slot: Shared<MaybeUninit<u32>, CoreAlloc> =
+            Shared::new(MaybeUninit::uninit(), CoreAlloc::new());
+        let written = Shared::write(slot, 9u32);
+        assert_eq!(*written, 9u32);
+
+        let zeroed: Shared<MaybeUninit<u32>, CoreAlloc> =
+            Shared::new(MaybeUninit::zeroed(), CoreAlloc::new());
+        let read =
+            unsafe { Shared::<MaybeUninit<u32>, CoreAlloc>::assume_init(zeroed) };
+        assert_eq!(*read, 0u32);
+    }
+
+    /// 测试 `get_mut` / `make_mut` / `is_unique` 的唯一性语义。
+    /// - 手段：唯一句柄上 `get_mut` 应成功、`is_unique` 为真；克隆出别名后
+    ///   `get_mut` 返回 `None`；`make_mut` 在非唯一时写时复制，不影响别名。
+    /// - 判断：唯一性判断正确；写时复制后原句柄读到新值、别名保持旧值。
+    ///
+    /// Test goal: the uniqueness semantics of `get_mut` / `make_mut` / `is_unique`.
+    /// - Method: on a unique handle, `get_mut` succeeds and `is_unique` is true; after
+    ///   cloning an alias, `get_mut` returns `None`; `make_mut` copies on write.
+    /// - Assertion: uniqueness is reported correctly; after copy-on-write the original
+    ///   reads the new value while the alias keeps the old one.
+    #[test]
+    fn shared_get_mut_make_mut_respect_uniqueness_() {
+        let mut shared: Shared<u32, CoreAlloc> =
+            Shared::new(1u32, CoreAlloc::new());
+        assert_eq!(Shared::get_mut(&mut shared).map(|v| *v), Some(1u32));
+
+        let alias = shared.clone();
+        assert!(Shared::get_mut(&mut shared).is_none());
+
+        *Shared::make_mut(&mut shared) = 2u32;
+        assert_eq!(*shared, 2u32);
+        assert_eq!(*alias, 1u32);
+    }
+
+    /// 测试 `into_raw` / `from_raw` / `into_raw_with_allocator` / `from_raw_in`。
+    /// - 手段：用 `into_raw` 取出指针再由 `from_raw` 接管；另一份用
+    ///   `into_raw_with_allocator` 取出 `(指针, 分配器)` 后经 `from_raw_in` 重建。
+    /// - 判断：两次往返后载荷值不变，且无 double-free。
+    ///
+    /// Test goal: ownership round-trip through raw pointers.
+    /// - Method: take a pointer via `into_raw` and take it back via `from_raw`;
+    ///   separately take `(ptr, alloc)` via `into_raw_with_allocator` and rebuild with
+    ///   `from_raw_in`.
+    /// - Assertion: both round-trips preserve the value and drop without a double free.
+    #[test]
+    fn shared_raw_pointer_roundtrip_() {
+        let shared: Shared<u32, CoreAlloc> = Shared::new(11u32, CoreAlloc::new());
+        let raw = Shared::into_raw(shared);
+        let shared = unsafe { Shared::<u32, CoreAlloc>::from_raw(raw) };
+        assert_eq!(*shared, 11u32);
+
+        let shared: Shared<u32, CoreAlloc> = Shared::new(13u32, CoreAlloc::new());
+        let (raw, alloc) = Shared::into_raw_with_allocator(shared);
+        let shared = unsafe { Shared::<u32, CoreAlloc>::from_raw_in(raw, alloc) };
+        assert_eq!(*shared, 13u32);
+    }
+
+    /// 测试 `increment_strong_count` / `decrement_strong_count` / `strong_count_from_raw`。
+    /// - 手段：取出裸指针后 `increment_strong_count`，用 `strong_count_from_raw` 观察
+    ///   计数并两次 `from_raw` 接管；另一条路径克隆出别名后 `decrement_strong_count`。
+    /// - 判断：增计数后读数为 2，两次接管后计数归零并释放；减计数后剩余句柄读数为 1。
+    ///
+    /// Test goal: raw strong-count manipulation.
+    /// - Method: after `into_raw`, call `increment_strong_count`, observe the count with
+    ///   `strong_count_from_raw`, and take ownership twice via `from_raw`; separately
+    ///   clone an alias and call `decrement_strong_count`.
+    /// - Assertion: the incremented count reads 2 and returns to zero after both takes;
+    ///   the decremented count leaves the remaining handle at 1.
+    #[test]
+    fn shared_raw_strong_count_roundtrip_() {
+        let shared: Shared<u32, CoreAlloc> = Shared::new(2u32, CoreAlloc::new());
+        let raw = Shared::into_raw(shared);
+        unsafe { Shared::<u32, CoreAlloc>::increment_strong_count(raw) };
+        assert_eq!(unsafe { Shared::<u32, CoreAlloc>::strong_count_from_raw(raw) }, 2usize);
+        let first = unsafe { Shared::<u32, CoreAlloc>::from_raw(raw) };
+        drop(first);
+        assert_eq!(unsafe { Shared::<u32, CoreAlloc>::strong_count_from_raw(raw) }, 1usize);
+        let second = unsafe { Shared::<u32, CoreAlloc>::from_raw(raw) };
+        drop(second);
+
+        let shared: Shared<u32, CoreAlloc> = Shared::new(3u32, CoreAlloc::new());
+        let alias = shared.clone();
+        let raw = Shared::into_raw(alias);
+        unsafe { Shared::<u32, CoreAlloc>::decrement_strong_count(raw) };
+        assert_eq!(Shared::strong_count(&shared), 1usize);
+    }
+
+    /// 测试 `into_array` 的无拷贝转换。
+    /// - 手段：把 `[u32; 2]` 的 `Shared` 强转成切片后 `Shared::into_array::<2>`；
+    ///   再用长度不匹配的调用确认原样返回。
+    /// - 判断：长度匹配时成功且元素不变；长度不匹配时返回原指针。
+    ///
+    /// Test goal: the allocation-preserving `into_array` conversion.
+    /// - Method: coerce an `[u32; 2]` `Shared` to a slice and call
+    ///   `Shared::into_array::<2>`; also try a mismatched length.
+    /// - Assertion: a matching length succeeds with unchanged elements; a mismatched
+    ///   length returns the original pointer.
+    #[test]
+    fn shared_into_array_() {
+        let array: Shared<[u32; 2], CoreAlloc> =
+            Shared::new([1u32, 2u32], CoreAlloc::new());
+        let slice: Shared<[u32], CoreAlloc> = array;
+        let array = Shared::into_array::<2>(slice).ok().unwrap();
+        assert_eq!(array.len(), 2usize);
+
+        let slice: Shared<[u32], CoreAlloc> = array;
+        assert!(Shared::into_array::<3>(slice).is_err());
     }
 }

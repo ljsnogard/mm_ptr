@@ -10,11 +10,11 @@ use core::{
     ops::{CoerceUnsized, Deref, Try},
     pin::Pin,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicPtr, AtomicUsize},
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering, fence},
 };
 
 use abs_mm::res_man::{TrAllocBy, TrBoxed, TrStrongShared, TrWeakShared};
-use atomex::{AtomexPtr, AtomicCount, CmpxchResult, TrAtomicFlags};
+use atomex::{AtomexPtr, AtomicCount, CmpxchResult};
 
 use crate::{
     alloc_utils_::handle_alloc_error_,
@@ -108,52 +108,54 @@ where
         unsafe {
             let inner = Self::try_allocate_for_layout(alloc, value_layout, mem_to_inner)?;
             let mut inner = NonNull::new_unchecked(inner);
-            let data = (&mut inner.as_mut().data_) as *mut T as *mut MaybeUninit<T>;
+            let data = inner.as_mut().data_ptr_mut_().as_ptr() as *mut MaybeUninit<T>;
             emplace(&mut *data);
-            Result::Ok(Self::from_shared_inner_(inner.as_ref()))
+            Result::Ok(Self::from_shared_inner_ptr_(inner))
         }
     }
 
     pub fn try_into_inner(self) -> Result<T, Self> {
         const LAST_COUNT: usize = 1usize;
-        const MAX_ATTEMPT: usize = 2usize;
+        const MAX_ATTEMPT: usize = 64usize;
         let mut opt_guard = Option::None;
-        let mut i = 0usize;
+        let mut attempt = 0usize;
         let racing_weak = self.racing_weak_().as_ptr();
-        // Though `Shared::downgrade` accepts `&Shared<T>`, it is not possible when
-        // strong count is 1 while other alias are still alive.
-        // This is prevented by the compiler.
-        // So it is not neccessary to acquire a guard from WeakInner backtrack.
+        // 只要还存在 WeakInner，就先取得 backtrack guard：从读出载荷到释放
+        // SharedInner 之间不能有 Weak 升级成功。WeakInner 是否存在与是否还有
+        // Weak 句柄无关（内部弱计数包含 SharedInner 的一份引用）。
         loop {
-            if Shared::strong_count(&self) > LAST_COUNT {
+            if Self::strong_count(&self) > LAST_COUNT {
                 break;
             }
-            let mut weak_inner_alive = false;
-            let shared_inner = unsafe { self.0.as_ref() };
-            if let Option::Some(p_weak_inner) = shared_inner.weak_().load() {
+            let p_inner = self.0;
+            let shared_inner = unsafe { p_inner.as_ref() };
+            let p_weak = shared_inner.weak_ptr_();
+            let mut has_weak_inner = false;
+            if !p_weak.is_null() {
                 // very unlikely in racing condition, only when this is poisoned.
-                if p_weak_inner.as_ptr() == racing_weak {
-                    if i > MAX_ATTEMPT {
+                if p_weak == racing_weak {
+                    if attempt > MAX_ATTEMPT {
                         break;
                     } else {
-                        i += 1usize;
+                        attempt += 1usize;
                         continue;
                     }
                 }
-                weak_inner_alive = true;
-                let weak_inner = unsafe { p_weak_inner.as_ref() };
-                if weak_inner.weak_count_usize() > 0usize {
-                    opt_guard = weak_inner
-                        .back_track_
-                        .try_lock(shared_inner, MAX_ATTEMPT)
-                        .ok();
+                has_weak_inner = true;
+                let weak_inner = unsafe { &*p_weak };
+                opt_guard = weak_inner
+                    .back_track_
+                    .try_lock(p_inner, MAX_ATTEMPT)
+                    .ok();
+                if opt_guard.is_none() {
+                    continue;
                 }
             }
-            if opt_guard.is_some() || !weak_inner_alive {
-                let mut this = MaybeUninit::new(self);
-                let shared_inner = unsafe { &mut this.assume_init_mut().0.as_mut() };
+            if opt_guard.is_some() || !has_weak_inner {
+                let this = MaybeUninit::new(self);
+                let shared_inner = unsafe { &mut *p_inner.as_ptr() };
                 let data = unsafe {
-                    let data = shared_inner.data_ptr().as_ptr().read();
+                    let data = shared_inner.data_ptr_mut_().as_ptr().read();
                     MaybeUninit::new(data)
                 };
                 let strong_count = shared_inner.decrease_strong_count();
@@ -192,13 +194,13 @@ where
         F: FnMut(usize, &mut MaybeUninit<T>),
     {
         unsafe {
-            let p = Self::try_allocate_for_inner_with_slice(alloc, len)?;
-            let inner = p.as_ref();
-            for (i, x) in inner.data_ptr().as_mut().iter_mut().enumerate() {
+            let mut p = Self::try_allocate_for_inner_with_slice(alloc, len)?;
+            let inner = p.as_mut();
+            for (i, x) in inner.data_ptr_mut_().as_mut().iter_mut().enumerate() {
                 let m = x as *mut T as *mut MaybeUninit<T>;
                 emplace_each(i, &mut *m);
             }
-            Result::Ok(Self::from_shared_inner_(inner))
+            Result::Ok(Self::from_shared_inner_ptr_(p))
         }
     }
 
@@ -281,9 +283,8 @@ where
         alloc: A,
     ) -> Result<Self, AllocError> {
         unsafe {
-            let mut a = Self::try_allocate_for_inner_with_slice(alloc, len)?;
-            let inner = a.as_mut();
-            Result::Ok(Self::from_shared_inner_(inner))
+            let a = Self::try_allocate_for_inner_with_slice(alloc, len)?;
+            Result::Ok(Self::from_shared_inner_ptr_(a))
         }
     }
 
@@ -341,12 +342,16 @@ where
         len: usize,
         alloc: A,
     ) -> Result<Self, AllocError> {
-        let x= Self::try_new_uninit_slice(len, alloc)?;
-        let p = unsafe {
-            // Safe because x is the only owner of the memory allocated
-            &mut *(x.as_ptr() as *mut [MaybeUninit<T>])
-        };
-        p.iter_mut().for_each(|m| *m = MaybeUninit::zeroed());
+        let mut x = Self::try_new_uninit_slice(len, alloc)?;
+        unsafe {
+            // Safe because x 是这块分配的唯一持有者，且从 `&mut` 派生可写投影。
+            let inner = x.0.as_mut();
+            inner
+                .data_ptr_mut_()
+                .as_mut()
+                .iter_mut()
+                .for_each(|m| *m = MaybeUninit::zeroed());
+        }
         Result::Ok(x)
     }
 }
@@ -387,7 +392,9 @@ where
         let inner = mem_to_inner(ptr.as_non_null_ptr().as_ptr());
         debug_assert_eq!(unsafe { Layout::for_value_raw(inner) }, layout);
         unsafe {
-            (&raw mut (*inner).alloc_).write(alloc);
+            // `alloc_` 以 `MaybeUninit` 保存，写入后为已初始化状态；这样
+            // `try_release_` 可以先把分配器 move 到栈上再用它归还内存。
+            (&raw mut (*inner).alloc_).write(MaybeUninit::new(alloc));
             (&raw mut (*inner).refc_).write(AtomicUsize::new(0usize));
             (&raw mut (*inner).weak_).write(AtomicPtr::new(ptr::null_mut()));
         }
@@ -426,19 +433,25 @@ where
         if Self::strong_count(&shared) != 1 || Self::weak_count(&shared) > 0 {
             return Result::Err(shared);
         };
-        // Safe because there is only one strong count
-        let opt_shared_inner = unsafe { shared.0.as_ptr().as_mut() };
-        let Option::Some(shared_inner) = opt_shared_inner else {
-            // should panic, but we don't have to.
-            return Result::Err(shared);
-        };
-        if let Option::Some(mut p_weak_inner) = shared_inner.weak_().load() {
-            let weak_inner = unsafe { p_weak_inner.as_mut() };
-            weak_inner.back_track_.pointer_.store(ptr::null_mut());
-        };
-        let inner = unsafe { shared.0.as_ref() };
+        let p_inner = shared.0;
+        let p_weak = unsafe { p_inner.as_ref() }.weak_ptr_();
+        let racing_weak = shared.racing_weak_().as_ptr();
+        if !p_weak.is_null() && p_weak != racing_weak {
+            // 已无 Weak 句柄（上面的 weak_count()==0），WeakInner 只为
+            // SharedInner 自己持有一份引用。释放它并清空槽位，使之后由
+            // `try_from_raw` 重建的 Shared 能重新初始化一个干净的 WeakInner。
+            unsafe {
+                p_inner
+                    .as_ref()
+                    .weak_
+                    .store(ptr::null_mut(), Ordering::SeqCst);
+                WeakInner::release_weak_inner_ptr_(p_weak);
+            }
+        }
+        // SAFETY: 强引用为 1 且无 Weak 句柄；从控制块原始指针派生可写载荷引用。
+        let data = unsafe { &raw mut (*p_inner.as_ptr()).data_ };
         mem::forget(shared);
-        unsafe { Result::Ok(inner.data_ptr().as_mut()) }
+        Result::Ok(unsafe { &mut *data })
     }
 
     /// Construct a `Shared<T, A>` from raw resource.
@@ -454,12 +467,11 @@ where
 
             // Reverse the offset to find the original ArcInner.
             let inner_ptr = raw.byte_sub(offset) as *mut SharedInner<T, A>;
-            let inner = inner_ptr.as_mut()?;
+            let inner = &*inner_ptr;
             if inner.strong_count() != 1 || inner.weak_count() > 0 {
                 return Option::None;
             }
-            let inner_ptr = NonNull::new_unchecked(inner);
-            Option::Some(Self(inner_ptr))
+            Option::Some(Self(NonNull::new_unchecked(inner_ptr)))
         }
     }
 
@@ -502,27 +514,41 @@ where
     /// Allocate a header for weak pointers if it is not allocated, and then
     /// create a `Weak<T, A>` associated with the header.
     pub fn downgrade(shared: &Shared<T, A>) -> Weak<T, A> {
-        let shared_inner = unsafe { shared.0.as_ref() };
-        let atom_weak = shared_inner.weak_();
-        let p_weak_inner: * mut WeakInner<T, A>;
-        let racing_weak = shared.racing_weak_();
+        let p_inner = shared.0;
+        let shared_inner = unsafe { p_inner.as_ref() };
+        let racing_weak = shared.racing_weak_().as_ptr();
+        let p_weak_inner: *mut WeakInner<T, A>;
         loop {
-            let r = atom_weak.try_spin_init(racing_weak);
-            if let Result::Err(p) = r {
-                // Judge if the WeakInner is locked or initialized by other.
-                // If initialized by other, it is a pointer other than dangling
-                if !ptr::eq(p.as_ptr(), racing_weak.as_ptr()) {
-                    p_weak_inner = p.as_ptr();
+            let r = shared_inner.weak_.compare_exchange_weak(
+                ptr::null_mut(),
+                racing_weak as *mut u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+            match r {
+                Result::Ok(_) => {
+                    let p = WeakInner::allocate_weak_inner(p_inner);
+                    shared_inner
+                        .weak_
+                        .store(p as *mut u8, Ordering::SeqCst);
+                    p_weak_inner = p;
                     break;
                 }
-            } else {
-                p_weak_inner = WeakInner::allocate_weak_inner(shared_inner);
-                atom_weak.store(p_weak_inner);
-                break;
+                Result::Err(current) => {
+                    let current = current as *mut WeakInner<T, A>;
+                    if !current.is_null() && current != racing_weak {
+                        // 已被其他线程初始化好，直接复用。
+                        p_weak_inner = current;
+                        break;
+                    }
+                    // null（compare_exchange_weak 伪失败）或 racing 哨兵：重试。
+                }
             }
         }
-        assert!(!p_weak_inner.is_null() && p_weak_inner != racing_weak.as_ptr());
-        Weak::<T, A>::from_weak_inner_(unsafe { &*p_weak_inner })
+        assert!(!p_weak_inner.is_null() && p_weak_inner != racing_weak);
+        Weak::<T, A>::from_weak_inner_ptr_(unsafe {
+            NonNull::new_unchecked(p_weak_inner)
+        })
     }
 
     pub fn strong_count(shared: &Shared<T, A>) -> usize {
@@ -542,13 +568,10 @@ where
         self.shared_inner_().allocator()
     }
 
-    fn from_shared_inner_(inner: &SharedInner<T, A>) -> Self {
-        inner.increase_strong_count();
-        let ptr = inner as *const _ as *mut _;
-        let Option::Some(p) = NonNull::new(ptr) else {
-            unreachable!("[Shared::from_inner_ptr_]")
-        };
-        Self(p)
+    fn from_shared_inner_ptr_(inner: NonNull<SharedInner<T, A>>) -> Self {
+        // SAFETY: 控制块在强引用清零前始终存活。
+        unsafe { inner.as_ref() }.increase_strong_count();
+        Self(inner)
     }
 
     const fn shared_inner_(&self) -> &SharedInner<T, A> {
@@ -560,11 +583,7 @@ where
     /// pointer is under racing conditioni.
     fn racing_weak_(&self) -> NonNull<WeakInner<T, A>> {
         unsafe {
-            NonNull::new_unchecked(self.shared_inner_()
-                as *const _
-                as *mut SharedInner<T, A>
-                as *mut WeakInner<T, A>
-            )
+            NonNull::new_unchecked(self.0.as_ptr() as *mut WeakInner<T, A>)
         }
     }
 }
@@ -575,10 +594,13 @@ where
     A: AllocatorClone,
 {
     fn drop(&mut self) {
-        let shared_inner = unsafe { self.0.as_mut() };
+        let p_inner = self.0.as_ptr();
+        // 先只用共享引用做原子递减；确认自己是最后一个强引用后，才取得 &mut。
+        let shared_inner = unsafe { &*p_inner };
         if shared_inner.decrease_strong_count() > 1 {
             return;
         }
+        let shared_inner = unsafe { &mut *p_inner };
         let may_drop = |p: NonNull<T>| unsafe { ptr::drop_in_place(p.as_ptr()) };
         loop {
             let opt_failure = shared_inner.try_release_(may_drop, Option::None);
@@ -598,7 +620,7 @@ where
     A: AllocatorClone,
 {
     fn clone(&self) -> Self {
-        Shared::from_shared_inner_(self.shared_inner_())
+        Shared::from_shared_inner_ptr_(self.0)
     }
 }
 
@@ -656,14 +678,13 @@ where
     A: AllocatorClone,
 {
     fn eq(&self, other: &Weak<T, A>) -> bool {
-        let Option::Some(w) = other.opt_weak_inner_() else {
+        let Option::Some(w) = other.inner_ else {
             return false;
         };
-        let Option::Some(s) = self.shared_inner_().weak_().load() else {
+        let Option::Some(s) = self.shared_inner_().weak_ptr_or_none_() else {
             return false;
         };
-        let s = unsafe { s.as_ref() };
-        ptr::eq(w, s)
+        ptr::eq(s.as_ptr(), w.as_ptr())
     }
 }
 
@@ -864,34 +885,36 @@ where
     }
 
     pub fn try_upgrade(&self) -> Result<Shared<T, A>, WeakUpgradeError> {
-        const MAX_ATTEMPT: usize = 2;
+        const MAX_ATTEMPT: usize = 64;
 
         let Option::Some(weak_inner) = self.opt_weak_inner_() else {
             return Result::Err(WeakUpgradeError::Unknown);
         };
-        let p_shared_pointer = weak_inner.ptr_shared_.as_ptr();
+        let p_shared_pointer = weak_inner.ptr_shared_;
         let res = weak_inner
             .back_track_
             .try_lock(p_shared_pointer, MAX_ATTEMPT);
         let Result::Ok(guard) = res else {
             return Result::Err(WeakUpgradeError::Contention);
         };
-        let shared_inner = guard.shared_inner();
-        if !ptr::eq(shared_inner, p_shared_pointer) {
+        if !ptr::addr_eq(
+            guard.shared_inner_ptr_().as_ptr(),
+            p_shared_pointer.as_ptr(),
+        ) {
             return Result::Err(WeakUpgradeError::Unknown)
         };
-        Result::Ok(Shared::from_shared_inner_(shared_inner))
+        Result::Ok(Shared::from_shared_inner_ptr_(p_shared_pointer))
     }
 
     /// Try to get the strong count. Sometimes this call returns `Option::None`
     /// because it can't be sure if the existence of the strong count.
     pub fn try_get_strong_count(&self) -> Option<usize> {
-        const MAX_ATTEMPT: usize = 1;
+        const MAX_ATTEMPT: usize = 64;
 
         let Option::Some(weak_inner) = self.opt_weak_inner_() else {
             return Option::None; // This is not an normal memory state
         };
-        let p_shared_pointer = weak_inner.ptr_shared_.as_ptr();
+        let p_shared_pointer = weak_inner.ptr_shared_;
         let res = weak_inner
             .back_track_
             .try_lock(p_shared_pointer, MAX_ATTEMPT);
@@ -900,7 +923,10 @@ where
         };
         // critical section is guarded from here
         let shared_inner = guard.shared_inner();
-        if !ptr::eq(shared_inner, p_shared_pointer) {
+        if !ptr::addr_eq(
+            guard.shared_inner_ptr_().as_ptr(),
+            p_shared_pointer.as_ptr(),
+        ) {
             return Option::None;
         };
         let c = Option::Some(shared_inner.strong_count());
@@ -910,29 +936,35 @@ where
     }
 
     pub fn weak_count(&self) -> usize {
-        self.opt_weak_inner_()
-            .map_or(0usize, |w| w.weak_count_usize())
+        self.opt_weak_inner_().map_or(0usize, |w| {
+            let internal = w.weak_count_usize();
+            // SharedInner 仍存活时，内部计数包含它自己持有的一份；SharedInner
+            // 已释放（backtrack 被 reset 为 null）时，那一份已经被递减掉，
+            // 内部计数就是 Weak 句柄数。
+            if w.back_track_.pointer_.pointer().is_null() {
+                internal
+            } else {
+                internal.saturating_sub(1)
+            }
+        })
     }
 
     pub fn allocator(&self) -> Option<&A> {
-        let mut inner = self.inner_?;
-        unsafe {
-            let owned = Owned::from_raw(inner.as_mut());
-            let p = owned.malloc() as *const A as *mut _;
-            let a = NonNull::new_unchecked(p);
-            mem::forget(owned);
-            Option::Some(a.as_ref())
-        }
+        let inner = self.inner_?;
+        // SAFETY: WeakInner 由 `Owned<WeakInner, A>` 分配，控制块在 WeakInner
+        // 存活期间一直有效；这里只计算其中 `alloc_` 字段的地址，不构造 `&mut`。
+        let p = unsafe {
+            Owned::<WeakInner<T, A>, A>::allocator_ptr_from_data_(inner.as_ptr())
+        };
+        // SAFETY: `self` 持有 WeakInner 的引用，返回的 `&A` 生命期受 `&self` 约束。
+        Option::Some(unsafe { &*p })
     }
 
-    fn from_weak_inner_(weak_inner: &WeakInner<T, A>) -> Self {
-        weak_inner.increase_weak_count();
-        let p = unsafe {
-            let ptr = weak_inner as *const WeakInner<T, A> as *mut _;
-            NonNull::new_unchecked(ptr)
-        };
+    fn from_weak_inner_ptr_(weak_inner: NonNull<WeakInner<T, A>>) -> Self {
+        // SAFETY: 调用方保证 WeakInner 仍然存活。
+        unsafe { weak_inner.as_ref() }.increase_weak_count();
         Weak {
-            inner_: Option::Some(p),
+            inner_: Option::Some(weak_inner),
         }
     }
 
@@ -947,34 +979,21 @@ where
     A: AllocatorClone,
 {
     fn drop(&mut self) {
-        let Option::Some(mut p_inner) = self.inner_ else {
+        let Option::Some(p_inner) = self.inner_ else {
             return;
         };
-        const LAST_COUNT: usize = 1usize;
-        let weak_inner = unsafe { p_inner.as_mut() };
-        if weak_inner.weak_count_usize() != LAST_COUNT {
-            weak_inner.decrease_weak_count();
+        // WeakInner 内部弱计数 = SharedInner 的一份 + 每个 Weak 句柄一份。
+        let weak_inner = unsafe { p_inner.as_ref() };
+        let prev = weak_inner.decrease_weak_count();
+        if prev != 1usize {
+            // 仍存在其他 Weak 句柄，或 SharedInner 尚未释放掉它那一份：
+            // 按设计保留 WeakInner。
             return;
         }
-        // 极端情况下，当 SharedInner 和 WeakInner 同时引用数降为 0 时有可能导致
-        // WeakInner 泄露，所以必须等待一个确定信号来释放 WeakInner 即 backtrack
-        // 被 reset。
-        {
-            let re = weak_inner.back_track_.try_read(usize::MAX);
-            let Result::Err(p) = re else {
-                return; // SharedInner 还是存活的，所以由它来释放
-            };
-            if weak_inner.weak_count_usize() != LAST_COUNT {
-                return; // 可能有其他 Shared::downgrade()
-            }
-            debug_assert!(
-                p.is_null(),
-                "[Weak<T, A>::Drop] assumes WeakInner should drop after SharedInner is released.",
-            );
-            weak_inner.decrease_weak_count();
-            WeakInner::release_weak_inner(weak_inner);
-            // return;
-        }
+        // prev == 1 说明这一份是 WeakInner 的最后一个引用（SharedInner 的那
+        // 一份已经先被释放），需要由这里回收。
+        fence(Ordering::Acquire);
+        unsafe { WeakInner::release_weak_inner_ptr_(p_inner.as_ptr()) };
     }
 }
 
@@ -984,8 +1003,8 @@ where
     A: AllocatorClone,
 {
     fn clone(&self) -> Self {
-        if let Option::Some(weak_inner) = self.opt_weak_inner_() {
-            Weak::from_weak_inner_(weak_inner)
+        if let Option::Some(weak_inner) = self.inner_ {
+            Weak::from_weak_inner_ptr_(weak_inner)
         } else {
             Weak::default()
         }
@@ -1101,7 +1120,10 @@ where
     A: AllocatorClone,
 {
     _pin_: PhantomPinned,
-    alloc_: A,
+    /// 以 `MaybeUninit<A>` 保存：`try_release_` 需要先把 `A` 按值移动到栈上，
+    /// 用它归还控制块内存后再析构它；`MaybeUninit` 让控制块在「分配器已被
+    /// move 出」的瞬间仍然是合法值（不会因字段未初始化而产生 UB）。
+    alloc_: MaybeUninit<A>,
     refc_: AtomicUsize,
     weak_: AtomicPtr<u8>,
     data_: T,
@@ -1112,21 +1134,23 @@ where
     T: ?Sized,
     A: AllocatorClone,
 {
-    #[allow(clippy::mut_from_ref)]
-    fn refc_(&self) -> AtomicCount<usize, &mut AtomicUsize> {
-        let this_mut = self as *const _ as *mut Self;
-        unsafe { AtomicCount::new(&mut (*this_mut).refc_) }
+    /// 仅用于地址比较的「racing」哨兵：WeakInner 的槽位在初始化期间会临时
+    /// 存放这个地址。任何解引用都必须排除它。
+    fn racing_weak_ptr_(&self) -> *mut WeakInner<T, A> {
+        self as *const Self as *mut WeakInner<T, A>
     }
 
-    #[allow(clippy::mut_from_ref)]
-    fn weak_(
-        &self,
-    ) -> AtomexPtr<WeakInner<T, A>, &mut AtomicPtr<WeakInner<T, A>>> {
-        let this_mut = self as *const _ as *mut Self;
-        unsafe {
-            let weak = &mut (*this_mut).weak_ as *mut AtomicPtr<u8>;
-            let weak = weak as *mut AtomicPtr<WeakInner<T, A>>;
-            AtomexPtr::new(&mut *weak)
+    fn weak_ptr_(&self) -> *mut WeakInner<T, A> {
+        self.weak_.load(Ordering::SeqCst) as *mut WeakInner<T, A>
+    }
+
+    fn weak_ptr_or_none_(&self) -> Option<NonNull<WeakInner<T, A>>> {
+        let p = self.weak_ptr_();
+        if p.is_null() || p == self.racing_weak_ptr_() {
+            Option::None
+        } else {
+            // SAFETY: 非空且不是 racing 哨兵，说明 WeakInner 已经完整初始化。
+            Option::Some(unsafe { NonNull::new_unchecked(p) })
         }
     }
 
@@ -1138,12 +1162,19 @@ where
     }
 
     const fn allocator(&self) -> &A {
-        &self.alloc_
+        // SAFETY: `alloc_` 在 `initialize_inner` 中写入，且只有 `try_release_`
+        // 会把它的值 move 出去；此后控制块不再被访问。
+        unsafe { self.alloc_.assume_init_ref() }
     }
 
     const fn data_ptr(&self) -> NonNull<T> {
-        let this_mut = self as *const _ as *mut Self;
-        unsafe { NonNull::new_unchecked(&mut (*this_mut).data_) }
+        // 只读投影：不创建 `&T`，更不把它转成可写指针。
+        unsafe { NonNull::new_unchecked(&raw const self.data_ as *mut T) }
+    }
+
+    fn data_ptr_mut_(&mut self) -> NonNull<T> {
+        // 可变投影：从 `&mut self` 派生并保留 DST 元数据。
+        unsafe { NonNull::new_unchecked(&raw mut self.data_) }
     }
 
     // /// Calculate the address of SharedInner<T, A> from a pointer to its `alloc_` field
@@ -1170,66 +1201,81 @@ where
         may_drop: impl FnOnce(NonNull<T>),
         mut opt_guard: Option<BackTrackGuard<'_, T, A>>,
     ) -> Option<ReleaseFailure> {
-        const MAX_ATTEMPT: usize = 4;
-        let this = self as *mut _ as *mut u8;
+        const MAX_ATTEMPT: usize = 64;
+        let this_ptr = unsafe { NonNull::new_unchecked(self as *mut Self) };
+        let this = this_ptr.as_ptr() as *mut u8;
         loop {
             // rc here may differ as its atomic.
-            let rc = self.refc_().val();
+            let rc = self.strong_count();
             if rc > 0 {
                 break Option::Some(ReleaseFailure::Resurrected(rc));
             }
-            let opt_weak_inner = unsafe { self.weak_().value().as_mut() };
-            let mut weak_inner_alive = false;
-            if let Option::Some(weak_inner) = opt_weak_inner {
-                weak_inner_alive = true;
-                if weak_inner.weak_count_usize() == 0 {
-                    WeakInner::release_weak_inner(weak_inner);
-                } else {
-                    if opt_guard.is_none() {
-                        opt_guard = weak_inner
-                            .back_track_
-                            .try_lock(self, MAX_ATTEMPT)
-                            .ok();
-                        continue;
-                    }
-                }
-            };
-            if weak_inner_alive && opt_guard.is_none() {
-                return Option::Some(ReleaseFailure::BacktrackBusy);
+            let p_weak = self.weak_ptr_();
+            // `racing_weak_ptr_()` 只可能在 downgrade 初始化 WeakInner 的窗口内
+            // 出现；强计数已经为 0 时不会再有 downgrade。
+            let weak_is_real =
+                !p_weak.is_null() && p_weak != self.racing_weak_ptr_();
+            if weak_is_real && opt_guard.is_none() {
+                let weak_inner = unsafe { &*p_weak };
+                let Result::Ok(guard) = weak_inner
+                    .back_track_
+                    .try_lock(this_ptr, MAX_ATTEMPT)
+                else {
+                    return Option::Some(ReleaseFailure::BacktrackBusy);
+                };
+                opt_guard = Option::Some(guard);
+                // 拿到 guard 后重新检查强计数，避免与升级竞争。
+                continue;
             }
-            let alloc = self.allocator().clone();
             let layout = Layout::for_value(self);
-            may_drop(self.data_ptr());
+            let data = self.data_ptr_mut_();
+            // 先把分配器按值移动到栈上。`alloc_` 是 `MaybeUninit<A>`，
+            // move 之后 `*self` 仍是合法的 `MaybeUninit` 值，而 `data`
+            // 指针已在 move 之前取出。
+            let alloc = unsafe { self.alloc_.assume_init_read() };
+            may_drop(data);
 
             let ptr = unsafe { NonNull::new_unchecked(this) };
+            // SAFETY: `ptr`/`layout` 恰好描述 `self` 所在的分配，且该分配
+            // 由 `alloc` 分配；`try_release_` 只会成功释放一次。
             unsafe { alloc.deallocate(ptr, layout) };
+            // 控制块内存已归还，栈上的分配器副本可以安全析构。
+            drop(alloc);
 
             if let Option::Some(guard) = opt_guard {
                 guard.reset_back_track();
+            }
+            if weak_is_real {
+                // 释放 SharedInner 对 WeakInner 的那一份引用；若 Weak 句柄仍
+                // 存在，此处不会归零，WeakInner 由最后一个 Weak 负责释放。
+                let prev = unsafe { &*p_weak }.decrease_weak_count();
+                if prev == 1usize {
+                    fence(Ordering::Acquire);
+                    unsafe { WeakInner::release_weak_inner_ptr_(p_weak) };
+                }
             }
             break Option::None;
         }
     }
 
     fn increase_strong_count(&self) -> usize {
-        self.refc_().inc()
+        self.refc_.fetch_add(1usize, Ordering::Acquire)
     }
 
     fn decrease_strong_count(&self) -> usize {
-        self.refc_().dec()
+        self.refc_.fetch_sub(1usize, Ordering::Release)
     }
 
     pub fn strong_count(&self) -> usize {
-        self.refc_().val()
+        self.refc_.load(Ordering::Relaxed)
     }
 
     pub fn weak_count(&self) -> usize {
-        unsafe {
-            self.weak_()
-                .pointer()
-                .as_ref()
-                .map_or(0, |w| w.weak_count_usize())
-        }
+        // 内部计数包含 `SharedInner` 自己的那一份引用；对外只暴露 Weak 句柄数。
+        self.weak_ptr_or_none_().map_or(0, |w| {
+            // SAFETY: WeakInner 在内部计数归零前保持存活。
+            unsafe { w.as_ref() }.weak_count_usize().saturating_sub(1)
+        })
     }
 }
 
@@ -1265,65 +1311,12 @@ where
     T: ?Sized,
     A: AllocatorClone,
 {
-    pub const fn new(p: &SharedInner<T, A>) -> Self {
-        let pointer = AtomicPtr::new(&p.alloc_ as *const A as *mut A);
+    pub fn new(p: NonNull<SharedInner<T, A>>) -> Self {
+        let pointer = AtomicPtr::new(SharedInner::sentinel_(p.as_ptr()));
         BackTrackSharedInner {
             pointer_: AtomexPtr::new(pointer),
             _mark_t_: PhantomData,
         }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.pointer_.load().is_none()
-    }
-
-    /// To calculate the address of WeakInner from the backtrack.
-    ///
-    /// # Safety
-    /// This will only work when ALL backtrack instances are the field of WeakInner.
-    unsafe fn weak_inner_(&self) -> &WeakInner<T, A> {
-        let offset = mem::offset_of!(WeakInner<T, A>, back_track_);
-        let this = self as *const Self;
-        let inner = unsafe { this.byte_sub(offset) as *const WeakInner<T, A> };
-        unsafe { inner.as_ref().unwrap() }
-    }
-
-    /// 尝试读取 backtrack 中的地址，如果是正常的 SharedInner 地址就返回 Ok
-    /// 超出最大尝试或者是其他的值是返回 Err
-    pub fn try_read(
-        &self,
-        max_attempt: usize,
-    ) -> Result<&SharedInner<T, A>, *mut A> {
-        let offset_alloc = mem::offset_of!(SharedInner<T, A>, alloc_);
-        let locked_val = self.dangling_val_();
-        let weak_inner = unsafe { self.weak_inner_() };
-        let p_shared_inner = weak_inner
-            .ptr_shared_
-            .as_ptr();
-        let p_shared_inner_thin = p_shared_inner as *mut u8;
-
-        let mut current;
-        let mut c = 0usize;
-        loop {
-            current = self.pointer_.pointer();
-            if current.is_null() {
-                break;
-            }
-            c += 1usize;
-            if current == locked_val {
-                continue;
-            }
-            let deduced_p = unsafe { current.byte_sub(offset_alloc) as usize };
-            if deduced_p == p_shared_inner_thin as usize {
-                let shared_inner = unsafe { &*p_shared_inner };
-                return Result::Ok(shared_inner)
-            }
-            if c >= max_attempt {
-                break;
-            }
-        }
-        Result::Err(current)
     }
 
     /// Try to acquire the backtrack guard by offering a correct reference to
@@ -1332,10 +1325,10 @@ where
     /// `SharedInner` instance.
     pub fn try_lock<'a>(
         &'a self,
-        p_shared_inner: *const SharedInner<T, A>,
+        p_shared_inner: NonNull<SharedInner<T, A>>,
         max_attempt: usize,
     ) -> Result<BackTrackGuard<'a, T, A>, Option<CmpxchResult<*mut A>>> {
-        let current = SharedInner::sentinel_(p_shared_inner);
+        let current = SharedInner::sentinel_(p_shared_inner.as_ptr());
         let locked_val = self.dangling_val_();
         assert_ne!(current, locked_val);
 
@@ -1348,11 +1341,8 @@ where
                 .pointer_
                 .try_once_compare_exchange_weak(current, expect, desire);
             if cmp_res.is_succ() {
-                unsafe {
-                    let shared_inner = &*p_shared_inner;
-                    let tk = BackTrackGuard::new(self, shared_inner);
-                    return Result::Ok(tk);
-                }
+                let tk = BackTrackGuard::new(self, p_shared_inner);
+                return Result::Ok(tk);
             }
             c += 1usize;
             result = Option::Some(cmp_res);
@@ -1384,17 +1374,13 @@ where
     T: ?Sized,
     A: AllocatorClone,
 {
-    pub const fn new(
+    pub fn new(
         back_track: &'a BackTrackSharedInner<T, A>,
-        shared_inner: &'a SharedInner<T, A>,
+        shared_inner: NonNull<SharedInner<T, A>>,
     ) -> Self {
-        let p = unsafe {
-            let p = shared_inner as *const _ as *mut SharedInner<T, A>;
-            NonNull::new_unchecked(p)
-        };
         BackTrackGuard {
             back_track_: back_track,
-            shared_inner_: Option::Some(p),
+            shared_inner_: Option::Some(shared_inner),
         }
     }
 
@@ -1402,6 +1388,10 @@ where
         // This is safe because shared_inner is initialized by reference. And
         // once it's changed to null, the guard will drop.
         unsafe { self.shared_inner_.unwrap().as_ref() }
+    }
+
+    pub fn shared_inner_ptr_(&self) -> NonNull<SharedInner<T, A>> {
+        self.shared_inner_.unwrap()
     }
 
     /// Consumes the guard and the back track will set to null pointer on drop.
@@ -1416,13 +1406,10 @@ where
     A: AllocatorClone,
 {
     fn drop(&mut self) {
-        let map_non_null = |p: NonNull<SharedInner<T, A>>| {
-            unsafe { &p.as_ref().alloc_ as *const _ as *mut A }
-        };
         let current = self.back_track_ as *const _ as *const A as *mut A;
         let target = self
             .shared_inner_
-            .map(map_non_null)
+            .map(|p| SharedInner::sentinel_(p.as_ptr()))
             .unwrap_or(ptr::null_mut());
         assert_ne!(current, target);
 
@@ -1448,6 +1435,8 @@ where
     /// mutated to null when the back-tracking SharedInner instance is
     /// dropping.
     back_track_: BackTrackSharedInner<T, A>,
+    /// 弱引用计数。1 代表 `SharedInner` 自己持有的那一份；每个 `Weak` 句柄
+    /// 再 +1。归零的一方负责释放 `WeakInner`。
     weak_count_: AtomicCount<usize>,
     ptr_shared_: NonNull<SharedInner<T, A>>,
 }
@@ -1457,27 +1446,27 @@ where
     T: ?Sized,
     A: AllocatorClone,
 {
-    pub const fn new(shared_inner: &SharedInner<T, A>) -> Self {
-        let p = shared_inner as *const _ as *mut SharedInner<T, A>;
-        let p = unsafe { NonNull::new_unchecked(p) };
+    pub fn new(shared_inner: NonNull<SharedInner<T, A>>) -> Self {
         WeakInner {
             _pinned_: PhantomPinned,
             back_track_: BackTrackSharedInner::new(shared_inner),
-            weak_count_: AtomicCount::new(AtomicUsize::new(0usize)),
-            ptr_shared_: p,
+            weak_count_: AtomicCount::new(AtomicUsize::new(1usize)),
+            ptr_shared_: shared_inner,
         }
     }
 
     fn allocate_weak_inner(
-        shared_inner: &SharedInner<T, A>,
+        shared_inner: NonNull<SharedInner<T, A>>,
     ) -> *mut WeakInner<T, A> {
-        let alloc = shared_inner.alloc_.clone();
-        Owned::leak(alloc.owned(WeakInner::new(shared_inner)))
+        // SAFETY: SharedInner 仍存活；只读取其分配器来克隆。
+        let alloc = unsafe { shared_inner.as_ref() }.allocator().clone();
+        Owned::into_raw(alloc.owned(WeakInner::new(shared_inner)))
     }
 
-    fn release_weak_inner(weak_inner: &mut WeakInner<T, A>) {
-        let p = unsafe { Owned::<WeakInner<T, A>, A>::from_raw(weak_inner) };
-        drop(p)
+    unsafe fn release_weak_inner_ptr_(weak_inner: *mut WeakInner<T, A>) {
+        // SAFETY: 调用方保证内部弱计数已经归零，没有其他 Weak/Shared 引用。
+        let owned = unsafe { Owned::<WeakInner<T, A>, A>::from_raw(weak_inner) };
+        drop(owned)
     }
 
     #[inline]
@@ -1578,10 +1567,12 @@ where
     ///
     /// `Shared<T, A>` 不实现 `DerefMut`，因此这是初始化共享槽位的唯一安全入口
     /// （`new_slice` 的 emplace 闭包是另一条）。
-    pub fn write(mut this: Self, value: T) -> Shared<T, A> {
+    pub fn write(this: Self, value: T) -> Shared<T, A> {
         // SAFETY: 调用方独占此句柄；`MaybeUninit<T>` 与 `T` 同布局。
         unsafe {
-            (this.0.as_mut().data_ptr().as_ptr() as *mut T).write(value);
+            let inner = this.0.as_ptr();
+            let data = &raw mut (*inner).data_ as *mut T;
+            data.write(value);
             let raw = Shared::into_raw(this);
             Shared::from_raw(raw as *const T)
         }
@@ -1626,16 +1617,23 @@ where
     /// 重建同一份所有权。
     pub fn into_raw(this: Self) -> *const T {
         let this = ManuallyDrop::new(this);
-        this.as_ptr()
+        let inner = this.0.as_ptr();
+        // SAFETY: `inner` 来自控制块的原始分配指针；返回载荷的只读指针，
+        // 控制块仍保持已分配并保留引用计数，供 `from_raw` 取回。
+        unsafe { &raw const (*inner).data_ }
     }
 
     /// 交出所有权并返回载荷指针与一份分配器克隆（对齐
     /// `Arc::into_raw_with_allocator`）。
     pub fn into_raw_with_allocator(this: Self) -> (*const T, A) {
-        let mut this = ManuallyDrop::new(this);
-        let inner = unsafe { this.0.as_mut() };
-        let alloc = unsafe { ptr::read(&raw const inner.alloc_) };
-        (inner.data_ptr().as_ptr(), alloc)
+        let this = ManuallyDrop::new(this);
+        let inner = this.0.as_ptr();
+        // SAFETY: `inner` 来自控制块的原始分配指针；直接做原始字段投影，
+        // 返回的指针保留整个分配的 provenance。`alloc_` 仍已初始化，按值
+        // move 给调用方，等待 `from_raw_in` 写回。
+        let data = unsafe { &raw const (*inner).data_ };
+        let alloc = unsafe { (*inner).alloc_.assume_init_read() };
+        (data, alloc)
     }
 
     /// 由载荷指针重新接管一份强引用（对齐 `Arc::from_raw`），不改变计数。
@@ -1665,7 +1663,9 @@ where
     pub unsafe fn from_raw_in(raw: *const T, alloc: A) -> Self {
         let this = unsafe { Self::from_raw(raw) };
         let inner = this.0.as_ptr();
-        unsafe { ptr::write(&raw mut (*inner).alloc_, alloc) };
+        unsafe {
+            ptr::write(&raw mut (*inner).alloc_, MaybeUninit::new(alloc));
+        }
         this
     }
 
@@ -1676,7 +1676,8 @@ where
     /// `ptr` 必须来自同一类型的 [`into_raw`](Self::into_raw)，且该强引用仍被一个
     /// 有效的 `Shared` 拥有。
     pub unsafe fn increment_strong_count(ptr: *const T) {
-        let inner = unsafe { &mut *Self::inner_from_raw_(ptr) };
+        // SAFETY: 调用方保证 `ptr` 对应的强引用仍有效。
+        let inner = unsafe { &*Self::inner_from_raw_(ptr) };
         inner.increase_strong_count();
     }
 
@@ -1688,10 +1689,13 @@ where
     /// 与 [`increment_strong_count`](Self::increment_strong_count) 相同；调用后不得
     /// 再使用该指针。
     pub unsafe fn decrement_strong_count(ptr: *const T) {
-        let inner = unsafe { &mut *Self::inner_from_raw_(ptr) };
+        let p_inner = unsafe { Self::inner_from_raw_(ptr) };
+        // 先共享递减；只有确认是最后一个强引用时才取得 &mut 进行释放。
+        let inner = unsafe { &*p_inner };
         if inner.decrease_strong_count() > 1 {
             return;
         }
+        let inner = unsafe { &mut *p_inner };
         let may_drop = |p: NonNull<T>| unsafe { ptr::drop_in_place(p.as_ptr()) };
         loop {
             let Option::Some(failure) = inner.try_release_(may_drop, Option::None) else {
@@ -1744,7 +1748,7 @@ where
             return Option::None;
         }
         // SAFETY: 只有一个强引用且没有弱引用，独占访问载荷。
-        Option::Some(unsafe { &mut *this.0.as_ref().data_ptr().as_ptr() })
+        Option::Some(unsafe { this.0.as_mut().data_ptr_mut_().as_mut() })
     }
 }
 
@@ -1764,7 +1768,7 @@ where
             *this = Self::new(cloned, this.malloc().clone());
         }
         // SAFETY: 上面的分支保证此刻是唯一强引用。
-        unsafe { &mut *this.0.as_ref().data_ptr().as_ptr() }
+        unsafe { this.0.as_mut().data_ptr_mut_().as_mut() }
     }
 }
 

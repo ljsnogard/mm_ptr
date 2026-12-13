@@ -90,7 +90,7 @@ where
         unsafe {
             let inner = self::try_allocate_for_layout(alloc, value_layout, mem_to_inner)?;
             let inner = &mut *inner;
-            let data = &mut inner.data_ as *mut T as *mut MaybeUninit<T>;
+            let data = inner.data_ptr_mut_().as_ptr() as *mut MaybeUninit<T>;
             emplace(&mut *data);
             Result::Ok(self::from_owned_inner_(inner))
         }
@@ -100,7 +100,7 @@ where
         unsafe {
             let mut this = ManuallyDrop::new(self);
             let owned_inner = this.0.as_mut();
-            let data = owned_inner.data_ptr().as_ptr().read();
+            let data = owned_inner.data_ptr_mut_().as_ptr().read();
             owned_inner.release(|_| ());
             data
         }
@@ -139,7 +139,7 @@ where
         unsafe {
             let mut a = Self::try_allocate_for_inner_with_slice(alloc, len, array_layout)?;
             let inner = a.as_mut();
-            for (u, x) in inner.data_ptr().as_mut().iter_mut().enumerate() {
+            for (u, x) in inner.data_ptr_mut_().as_mut().iter_mut().enumerate() {
                 let m = x as *mut T as *mut MaybeUninit<T>;
                 emplace_items(u, &mut *m);
             }
@@ -301,9 +301,11 @@ where
     A: 'a + Allocator,
 {
     pub fn leak(owned: Owned<T, A>) -> &'a mut T {
-        let inner = unsafe { owned.0.as_ref() };
+        let inner = owned.0.as_ptr();
         core::mem::forget(owned);
-        unsafe { inner.data_ptr().as_mut() }
+        // SAFETY: `owned` 已泄漏，之后不会再有任何别名；`inner` 来自控制块的
+        // 原始分配指针，具备可变权限。
+        unsafe { &mut (*inner).data_ }
     }
 }
 
@@ -362,6 +364,22 @@ where
 
     pub const fn as_ptr(&self) -> *const T {
         unsafe { self.0.as_ref().data_ptr().as_ptr() }
+    }
+
+    /// 由载荷指针计算控制块内 `alloc_` 字段的地址，**不构造任何引用**。
+    ///
+    /// 供 `Weak::allocator` 在只持有 `&WeakInner` 时取得分配器地址使用。
+    ///
+    /// # Safety
+    ///
+    /// `data` 必须是指向同一 `Owned<T, A>` 控制块载荷的有效指针。
+    pub(crate) unsafe fn allocator_ptr_from_data_(data: *const T) -> *const A {
+        let offset = unsafe { Self::data_offset_from_inner_base_(data) };
+        let inner = unsafe { data.byte_sub(offset) as *const u8 };
+        let alloc_offset = mem::offset_of!(OwnedInner<(), A>, alloc_);
+        // SAFETY: `OwnedInner` 的 `alloc_` 字段位于控制块内，且 `MaybeUninit<A>`
+        // 与 `A` 同地址。
+        unsafe { inner.add(alloc_offset) as *const A }
     }
 
     /// Get the offset within an `OwnedInner` for the payload behind a pointer.
@@ -434,7 +452,9 @@ where
     let inner = mem_to_inner(ptr.as_non_null_ptr().as_ptr());
     debug_assert_eq!(unsafe { Layout::for_value_raw(inner) }, layout);
 
-    unsafe { (&raw mut (*inner).alloc_).write(alloc); }
+    // `alloc_` 以 `MaybeUninit` 保存，保证在 `release` 之前任意时刻都可以
+    // 安全地按值取出分配器；写入后它即为已初始化状态。
+    unsafe { (&raw mut (*inner).alloc_).write(MaybeUninit::new(alloc)); }
     inner
 }
 
@@ -503,7 +523,7 @@ where
     A: Allocator,
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { self.0.as_mut().data_ptr().as_mut() }
+        unsafe { self.0.as_mut().data_ptr_mut_().as_mut() }
     }
 }
 
@@ -661,7 +681,10 @@ where
     A: Allocator,
 {
     _pin_: PhantomPinned,
-    alloc_: A,
+    /// 以 `MaybeUninit<A>` 保存：`release` 需要先把 `A` 按值移动到栈上，
+    /// 用它归还控制块内存后再析构它；`MaybeUninit` 让控制块在「分配器已被
+    /// move 出」的瞬间仍然是合法值（不会因字段未初始化而产生 UB）。
+    alloc_: MaybeUninit<A>,
     data_: T,
 }
 
@@ -671,13 +694,19 @@ where
     A: Allocator,
 {
     pub const fn allocator(&self) -> &A {
-        &self.alloc_
+        // SAFETY: `alloc_` 在 `initialize_inner` 中写入，且只有 `release`
+        // 会把它的值 move 出去；此后控制块不再被访问。
+        unsafe { self.alloc_.assume_init_ref() }
     }
 
     pub const fn data_ptr(&self) -> NonNull<T> {
-        unsafe {
-            NonNull::new_unchecked(&self.data_ as *const T as *mut _)
-        }
+        // 只读投影：用原始借用取地址，避免把 `&T` 转成可写指针。
+        unsafe { NonNull::new_unchecked(&raw const self.data_ as *mut T) }
+    }
+
+    fn data_ptr_mut_(&mut self) -> NonNull<T> {
+        // 可变投影：从 `&mut self` 派生，保留写权限与 DST 元数据。
+        unsafe { NonNull::new_unchecked(&raw mut self.data_) }
     }
 }
 
@@ -691,12 +720,19 @@ where
         may_drop: impl FnOnce(NonNull<T>),
     ) {
         let ptr = unsafe { NonNull::new_unchecked(self as *mut _ as *mut u8) };
-        let alloc = self.allocator();
-        unsafe {
-            let layout = Layout::for_value(self);
-            may_drop(self.data_ptr());
-            alloc.deallocate(ptr, layout);
-        }
+        let layout = Layout::for_value(self);
+        let data = self.data_ptr_mut_();
+        // 先把分配器按值移动到栈上。控制块的 `alloc_` 是 `MaybeUninit<A>`，
+        // 因此这次 move 之后 `*self` 仍然是一个合法的 `MaybeUninit` 值，
+        // 可以继续读取 `data_`（下方已提前取出 `data` 指针）。
+        let alloc = unsafe { self.alloc_.assume_init_read() };
+        may_drop(data);
+        // SAFETY: `ptr`/`layout` 恰好描述 `self` 所在的这块分配，且该分配
+        // 由 `alloc` 分配；`release` 只会在控制块生命周期结束时调用一次。
+        unsafe { alloc.deallocate(ptr, layout) };
+        // 控制块内存已经归还，此时栈上的分配器副本不再被任何内部指针引用，
+        // 可以安全地执行它自身的析构。
+        drop(alloc);
     }
 }
 
@@ -750,7 +786,8 @@ where
     /// 不分配、不 panic。
     pub fn write(this: Self, value: T) -> Owned<T, A> {
         unsafe {
-            (this.0.as_ref().data_ptr().as_ptr() as *mut T).write(value);
+            let inner = this.0.as_ptr();
+            (&raw mut (*inner).data_ as *mut T).write(value);
             let raw = Owned::into_raw(this);
 
             // SAFETY: `MaybeUninit<T>` 与 `T` 同大小、同对齐；`into_raw` 之后同一
@@ -773,7 +810,9 @@ where
 
     /// 取未初始化槽位的可变指针（对齐 `Box::as_mut_ptr`）。
     pub fn as_mut_ptr(this: &mut Self) -> *mut T {
-        unsafe { this.0.as_ref().data_ptr().as_ptr() as *mut T }
+        let inner = this.0.as_ptr();
+        // SAFETY: 从控制块的原始分配指针直接投影，保留整块分配的 provenance。
+        unsafe { &raw mut (*inner).data_ as *mut T }
     }
 }
 
@@ -806,7 +845,10 @@ where
     /// 借用；`into_raw` 的语义是「所有权暂时转移」，可用 `from_raw` 取回。
     pub fn into_raw(this: Self) -> *mut T {
         let this = ManuallyDrop::new(this);
-        this.as_ptr() as *mut T
+        let inner = this.0.as_ptr();
+        // SAFETY: `inner` 来自控制块的原始分配指针；返回载荷的可写指针，
+        // 控制块仍保持已分配，供 `from_raw` 取回。
+        unsafe { &raw mut (*inner).data_ }
     }
 
     /// 交出所有权并返回载荷指针与一份分配器克隆（对齐
@@ -816,10 +858,14 @@ where
     /// 移交给调用方，因而即使 `A: !Clone` 也能在 [`from_raw_in`](Self::from_raw_in)
     /// 配对重建时使用。
     pub fn into_raw_with_allocator(this: Self) -> (*mut T, A) {
-        let mut this = ManuallyDrop::new(this);
-        let inner = unsafe { this.0.as_mut() };
-        let alloc = unsafe { ptr::read(&raw const inner.alloc_) };
-        (inner.data_ptr().as_ptr(), alloc)
+        let this = ManuallyDrop::new(this);
+        let inner = this.0.as_ptr();
+        // SAFETY: `inner` 来自控制块的原始分配指针。这里从它直接做原始字段
+        // 投影，返回的指针保留整个分配的 provenance；`alloc_` 仍处于已初始化
+        // 状态，按值 move 给调用方，等待 `from_raw_in` 写回。
+        let data = unsafe { &raw mut (*inner).data_ };
+        let alloc = unsafe { (*inner).alloc_.assume_init_read() };
+        (data, alloc)
     }
 
     /// 由载荷指针与分配器重新接管所有权（对齐 `Box::from_raw_in`）。
@@ -831,7 +877,9 @@ where
     pub unsafe fn from_raw_in(raw: *mut T, alloc: A) -> Self {
         let this = unsafe { Self::from_raw(raw) };
         let inner = this.0.as_ptr();
-        unsafe { ptr::write(&raw mut (*inner).alloc_, alloc) };
+        unsafe {
+            ptr::write(&raw mut (*inner).alloc_, MaybeUninit::new(alloc));
+        }
         this
     }
 
@@ -898,9 +946,9 @@ where
     ///
     /// 原分配被复用，不再额外分配。
     pub fn take(this: Self) -> (T, Owned<MaybeUninit<T>, A>) {
-        let mut this = ManuallyDrop::new(this);
-        let inner = unsafe { this.0.as_mut() };
-        let data_ptr = inner.data_ptr().as_ptr();
+        let this = ManuallyDrop::new(this);
+        let inner = this.0.as_ptr();
+        let data_ptr = unsafe { &raw mut (*inner).data_ };
         let data = unsafe { data_ptr.read() };
         // SAFETY: 载荷已被读出，原分配仍由返回的 `Owned<MaybeUninit<T>, A>` 接管；
         // 两种类型的控制块布局只差在数据字段的类型（同大小、同对齐）。

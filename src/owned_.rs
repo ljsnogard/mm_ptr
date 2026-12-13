@@ -430,8 +430,16 @@ where
 {
     let layout = inner_layout_for_value_layout(&alloc, value_layout)
         .map_err(|_| AllocError)?;
-    let Result::Ok(ptr) = alloc.allocate(layout) else {
-        return Result::Err(AllocError)
+    // 与 `Box` 一致：控制块整体为零尺寸时不调用分配器，而是使用对齐的
+    // dangling 指针。此时 `T` 和 `A` 都是 ZST，`MaybeUninit<A>` 与 `data_`
+    // 的写入/读取都是零字节操作，在 dangling 地址上仍然合法。
+    let ptr = if layout.size() == 0usize {
+        NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0usize)
+    } else {
+        let Result::Ok(ptr) = alloc.allocate(layout) else {
+            return Result::Err(AllocError)
+        };
+        ptr
     };
     let inner = unsafe {
         self::initialize_inner(ptr, layout, mem_to_inner, alloc)
@@ -719,7 +727,6 @@ where
         &mut self,
         may_drop: impl FnOnce(NonNull<T>),
     ) {
-        let ptr = unsafe { NonNull::new_unchecked(self as *mut _ as *mut u8) };
         let layout = Layout::for_value(self);
         let data = self.data_ptr_mut_();
         // 先把分配器按值移动到栈上。控制块的 `alloc_` 是 `MaybeUninit<A>`，
@@ -727,11 +734,16 @@ where
         // 可以继续读取 `data_`（下方已提前取出 `data` 指针）。
         let alloc = unsafe { self.alloc_.assume_init_read() };
         may_drop(data);
-        // SAFETY: `ptr`/`layout` 恰好描述 `self` 所在的这块分配，且该分配
-        // 由 `alloc` 分配；`release` 只会在控制块生命周期结束时调用一次。
-        unsafe { alloc.deallocate(ptr, layout) };
-        // 控制块内存已经归还，此时栈上的分配器副本不再被任何内部指针引用，
-        // 可以安全地执行它自身的析构。
+        if layout.size() != 0usize {
+            let ptr = unsafe {
+                NonNull::new_unchecked(self as *mut _ as *mut u8)
+            };
+            // SAFETY: `ptr`/`layout` 恰好描述 `self` 所在的这块分配，且该分配
+            // 由 `alloc` 分配；`release` 只会在控制块生命周期结束时调用一次。
+            unsafe { alloc.deallocate(ptr, layout) };
+        }
+        // 控制块内存已归还（零尺寸时本来就没有分配），栈上的分配器副本可以
+        // 安全析构。
         drop(alloc);
     }
 }

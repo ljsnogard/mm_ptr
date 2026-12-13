@@ -26,6 +26,7 @@ use core::alloc::AllocatorClone;
 use std::{
     alloc::{AllocError, Allocator, Global, Layout},
     collections::HashMap,
+    mem::MaybeUninit,
     ptr::NonNull,
     sync::{
         Arc, Mutex,
@@ -525,4 +526,191 @@ fn concurrent_shared_weak_release_should_not_leak_() {
         drop(shared);
         assert_settled_(&state);
     }
+}
+
+/// 本身为零尺寸的测试分配器，用于验证 ZST 控制块不会触发分配/归还。
+/// A zero-sized test allocator used to prove that ZST control blocks never
+/// invoke allocate/deallocate.
+static ZST_ALLOC_CALLS_: AtomicUsize = AtomicUsize::new(0);
+static ZST_DEALLOC_CALLS_: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone, Copy)]
+struct ZstAlloc;
+
+// SAFETY: 实际内存委托给 `Global`；本类型只用于断言 ZST 路径不调用分配器。
+// SAFETY: memory is delegated to `Global`; this type only asserts that ZST
+// paths never call the allocator.
+unsafe impl Allocator for ZstAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        ZST_ALLOC_CALLS_.fetch_add(1usize, Ordering::SeqCst);
+        assert!(layout.size() > 0usize, "零尺寸控制块不应调用 allocate",);
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        ZST_DEALLOC_CALLS_.fetch_add(1usize, Ordering::SeqCst);
+        assert!(layout.size() > 0usize, "零尺寸控制块不应调用 deallocate",);
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+// SAFETY: `ZstAlloc` 是 Copy 的零尺寸分配器，克隆与原实例等价。
+// SAFETY: `ZstAlloc` is a Copy zero-sized allocator; clones are equivalent.
+unsafe impl AllocatorClone for ZstAlloc {}
+
+/// 测试 ZST 控制块使用 dangling 指针、不实际分配。
+/// - 手段：用零尺寸的 `ZstAlloc` 构造 `Owned<(), ZstAlloc>`、空切片/空未初始化
+///   切片，并覆盖 `into_raw`/`from_raw`、`into_raw_with_allocator`/`from_raw_in`、
+///   `into_inner`、`leak` 与 ZST trait object coercion；最后用非 ZST 载荷确认
+///   分配器在需要时仍会正常调用。
+/// - 判断：所有 ZST 路径结束后 `allocate`/`deallocate` 计数均为 0；非 ZST
+///   路径各调用一次，且不 panic。
+///
+/// Test goal: ZST control blocks use a dangling pointer instead of allocating.
+/// - Method: build `Owned<(), ZstAlloc>`, empty slice and empty uninit slice with
+///   the zero-sized `ZstAlloc`, covering raw round-trips, `into_inner`, `leak`,
+///   and ZST trait-object coercion; finally use a non-ZST payload to verify the
+///   allocator is still called when needed.
+/// - Assertion: after all ZST paths both counters are zero; the non-ZST path
+///   performs one allocation and one deallocation without panicking.
+#[test]
+fn owned_zst_should_use_dangling_without_allocating_() {
+    ZST_ALLOC_CALLS_.store(0usize, Ordering::SeqCst);
+    ZST_DEALLOC_CALLS_.store(0usize, Ordering::SeqCst);
+
+    // sized ZST payload + ZST allocator
+    let owned: Owned<(), ZstAlloc> = Owned::new((), ZstAlloc);
+    assert_eq!(*owned, ());
+    drop(owned);
+
+    // empty `[u8]`
+    let slice: Owned<[u8], ZstAlloc> = Owned::new_slice(0usize, |_, _| {}, ZstAlloc);
+    assert_eq!(slice.len(), 0usize);
+    drop(slice);
+
+    // empty `[MaybeUninit<u8>]`
+    let uninit: Owned<[MaybeUninit<u8>], ZstAlloc> = Owned::new_uninit_slice(0usize, ZstAlloc);
+    assert_eq!(uninit.len(), 0usize);
+    drop(uninit);
+
+    // into_raw / from_raw
+    let owned: Owned<(), ZstAlloc> = Owned::new((), ZstAlloc);
+    let raw = Owned::into_raw(owned);
+    let owned = unsafe { Owned::<(), ZstAlloc>::from_raw(raw) };
+    drop(owned);
+
+    // into_raw_with_allocator / from_raw_in
+    let owned: Owned<(), ZstAlloc> = Owned::new((), ZstAlloc);
+    let (raw, alloc) = Owned::into_raw_with_allocator(owned);
+    let owned = unsafe { Owned::<(), ZstAlloc>::from_raw_in(raw, alloc) };
+    drop(owned);
+
+    // into_inner
+    let owned: Owned<(), ZstAlloc> = Owned::new((), ZstAlloc);
+    owned.into_inner();
+
+    // leak / from_raw
+    let owned: Owned<(), ZstAlloc> = Owned::new((), ZstAlloc);
+    let leaked: &mut () = Owned::leak(owned);
+    let owned = unsafe { Owned::<(), ZstAlloc>::from_raw(leaked) };
+    drop(owned);
+
+    // ZST trait object coercion
+    trait ZstTrait {}
+    impl ZstTrait for () {}
+    let owned: Owned<(), ZstAlloc> = Owned::new((), ZstAlloc);
+    let dyn_owned: Owned<dyn ZstTrait, ZstAlloc> = owned;
+    drop(dyn_owned);
+
+    assert_eq!(ZST_ALLOC_CALLS_.load(Ordering::SeqCst), 0usize);
+    assert_eq!(ZST_DEALLOC_CALLS_.load(Ordering::SeqCst), 0usize);
+
+    // 非 ZST 载荷仍应正常走分配/归还。
+    let owned: Owned<u32, ZstAlloc> = Owned::new(7u32, ZstAlloc);
+    assert_eq!(*owned, 7u32);
+    drop(owned);
+    assert_eq!(ZST_ALLOC_CALLS_.load(Ordering::SeqCst), 1usize);
+    assert_eq!(ZST_DEALLOC_CALLS_.load(Ordering::SeqCst), 1usize);
+}
+
+/// 带 `Drop` 的零尺寸分配器，用于确认 ZST 控制块不分配、但分配器本身仍被析构。
+/// A zero-sized allocator with `Drop`, used to confirm that ZST control blocks
+/// do not allocate while the allocator itself is still dropped.
+static ZST_DROP_ALLOC_DROPS_: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone)]
+struct ZstDropAlloc;
+
+impl Drop for ZstDropAlloc {
+    fn drop(&mut self) {
+        ZST_DROP_ALLOC_DROPS_.fetch_add(1usize, Ordering::SeqCst);
+    }
+}
+
+// SAFETY: 实际内存委托给 `Global`；本类型只用于验证 ZST 路径的析构。
+// SAFETY: memory is delegated to `Global`; this type only checks ZST drops.
+unsafe impl Allocator for ZstDropAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        assert!(layout.size() > 0usize, "零尺寸控制块不应调用 allocate",);
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        assert!(layout.size() > 0usize, "零尺寸控制块不应调用 deallocate",);
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+// SAFETY: `ZstDropAlloc` 是零尺寸分配器，克隆与原实例等价。
+// SAFETY: `ZstDropAlloc` is a zero-sized allocator; clones are equivalent.
+unsafe impl AllocatorClone for ZstDropAlloc {}
+
+/// 测试 ZST 控制块使用 dangling 时不分配，但分配器的 `Drop` 仍会执行。
+/// - 手段：用带 `Drop` 的 `ZstDropAlloc` 构造并析构 `Owned<(), _>`，覆盖直接
+///   析构、`into_inner`、`into_raw`/`from_raw`、`into_raw_with_allocator` 的
+///   move-out 路径，以及高对齐空切片。
+/// - 判断：所有路径都不调用 allocate/deallocate；直接析构与经 raw 往返后析构
+///   的分配器 Drop 次数符合预期，高对齐空切片可正常析构。
+///
+/// Test goal: ZST control blocks use dangling without allocating, while the
+/// allocator's `Drop` still runs.
+/// - Method: build and drop `Owned<(), _>` with a dropping `ZstDropAlloc`,
+///   covering plain drop, `into_inner`, raw round-trips, the
+///   `into_raw_with_allocator` move-out path, and a highly-aligned empty slice.
+/// - Assertion: no allocate/deallocate is called; allocator drop counts match
+///   the expected paths, and the highly-aligned empty slice drops cleanly.
+#[test]
+fn owned_zst_should_drop_zst_allocator_() {
+    ZST_DROP_ALLOC_DROPS_.store(0usize, Ordering::SeqCst);
+
+    // plain drop: release 移动 A 到栈上并析构。
+    {
+        let owned: Owned<(), ZstDropAlloc> = Owned::new((), ZstDropAlloc);
+        assert_eq!(*owned, ());
+    }
+    assert_eq!(ZST_DROP_ALLOC_DROPS_.load(Ordering::SeqCst), 1usize);
+
+    // into_inner：同样在 release 中析构 A。
+    let owned: Owned<(), ZstDropAlloc> = Owned::new((), ZstDropAlloc);
+    owned.into_inner();
+    assert_eq!(ZST_DROP_ALLOC_DROPS_.load(Ordering::SeqCst), 2usize);
+
+    // into_raw / from_raw：重建后析构 A。
+    let owned: Owned<(), ZstDropAlloc> = Owned::new((), ZstDropAlloc);
+    let raw = Owned::into_raw(owned);
+    let owned = unsafe { Owned::<(), ZstDropAlloc>::from_raw(raw) };
+    drop(owned);
+    assert_eq!(ZST_DROP_ALLOC_DROPS_.load(Ordering::SeqCst), 3usize);
+
+    // into_raw_with_allocator：A 移交给调用方，由调用方析构。
+    let owned: Owned<(), ZstDropAlloc> = Owned::new((), ZstDropAlloc);
+    let (_, alloc) = Owned::into_raw_with_allocator(owned);
+    drop(alloc);
+    assert_eq!(ZST_DROP_ALLOC_DROPS_.load(Ordering::SeqCst), 4usize);
+
+    // 高对齐的空切片也应走 dangling 路径。
+    let slice: Owned<[u64], ZstDropAlloc> = Owned::new_slice(0usize, |_, _| {}, ZstDropAlloc);
+    assert_eq!(slice.len(), 0usize);
+    drop(slice);
+    assert_eq!(ZST_DROP_ALLOC_DROPS_.load(Ordering::SeqCst), 5usize);
 }

@@ -20,20 +20,20 @@
 
 - [#1](https://github.com/ljsnogard/mm_ptr/issues/1)
   - 标题：`OwnedInner`/`SharedInner` 内嵌的 `Allocator` 在控制块释放时未被析构
-  - 状态：已修复（commit `5322450`；回归测试 `tests/alloc_drop_.rs`）
+  - 状态：已关闭（commit `06af41f`；回归测试 `tests/alloc_drop_.rs`）
   - 结论摘要：控制块的 `alloc_` 改为 `MaybeUninit<A>`；释放时先
     `assume_init_read()` 把 `A` 移到栈上，用该实例 `deallocate` 归还控制块，
     再 `drop(alloc)`。定稿于 #1。
 - [#2](https://github.com/ljsnogard/mm_ptr/issues/2)
   - 标题：最后一个 `Weak` 先于 `Shared` 释放时 `WeakInner` 及其分配器整体泄漏
-  - 状态：已修复（commit `4b43af1`）
+  - 状态：已关闭（commit `06af41f`）
   - 结论摘要：弱计数改为 Arc 式：`WeakInner` 初始计数 1 代表 `SharedInner`
     的引用，每个 `Weak` +1，归零者释放。Shared 全析构后仍有 Weak 时，
     `WeakInner` 按设计继续保留到最后一个 Weak 析构。定稿于 #2。
 - [#3](https://github.com/ljsnogard/mm_ptr/issues/3)
   - 标题：`data_ptr` 从 `&self` 构造可写指针，`DerefMut`/`get_mut` 等路径存在
     provenance UB
-  - 状态：已修复（commit `4b43af1`）
+  - 状态：已关闭（commit `06af41f`）
   - 结论摘要：`data_ptr` 只做 `&raw const` 投影，新增 `data_ptr_mut_(&mut self)`
     用 `&raw mut` 取地址；`SharedInner` 的原子字段改为直接 `&self` 访问；
     `Shared`/`Weak` 句柄全程保存分配 provenance。定稿于 #3。
@@ -46,9 +46,10 @@
     （涉及公开 API，需先定稿）。
 - [#5](https://github.com/ljsnogard/mm_ptr/issues/5)
   - 标题：`OwnedInner` 在 `T`/`A` 均为 ZST 时产生零尺寸分配，触发 `alloc(0)` UB
-  - 状态：待修复
-  - 摘要：`Owned<ZST, ZSTAllocator>` 的控制块布局为 0；候选方案是给
-    `OwnedInner` 增加非零尺寸标记字段，并保证布局/偏移计算一致。
+  - 状态：已修复（本地 commit `6bd00d9`；待推送/合并后关闭）
+  - 结论摘要：与 `Box` 一致，控制块整体为零尺寸时不调用分配器，改用
+    `layout.dangling_ptr()`；`release` 仅在 layout 非零时 deallocate，A 仍
+    先移到栈上再析构。ZST 的读写/drop 对对齐 dangling 地址合法。定稿于 #5。
 
 
 ## 文件命名与写作约定
